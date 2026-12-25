@@ -1,78 +1,75 @@
 === Booty Dice Verifier (normal) ===
-Dice combos: 462  Keep sub-multisets: 924
-Transition matrix: 12376 non-zeros (2.9% dense)
 Phase 1: double-precision refinement (Anderson(10))...
-Layer ( 1, 1)  iters= 14        residual=7.97e-13  |V-V*|<=2.91e-11  elapsed=6.0s
-Layer ( 1, 2)  iters= 15        residual=6.83e-13  |V-V*|<=5.41e-11  elapsed=13.9s
-Layer ( 2, 2)  iters= 18        residual=5.95e-13  |V-V*|<=7.58e-11  elapsed=18.6s
-Layer ( 1, 3)  iters= 16        residual=4.14e-13  |V-V*|<=9.09e-11  elapsed=27.1s
-Layer ( 2, 3)  iters= 17        residual=9.39e-13  |V-V*|<=1.25e-10  elapsed=36.3s
-Layer ( 3, 3)  iters= 16        residual=1.01e-12  |V-V*|<=1.62e-10  elapsed=40.7s
-Layer ( 1, 4)  iters= 17        residual=6.15e-13  |V-V*|<=1.84e-10  elapsed=49.6s
-Layer ( 2, 4)  iters= 18        residual=7.25e-13  |V-V*|<=2.11e-10  elapsed=59.7s
-Layer ( 3, 4)  iters= 18        residual=4.86e-13  |V-V*|<=2.29e-10  elapsed=70.2s
-Layer ( 4, 4)  iters= 17        residual=8.67e-13  |V-V*|<=2.60e-10  elapsed=75.0s
-Layer ( 1, 5)  iters= 16        residual=8.01e-13  |V-V*|<=2.90e-10  elapsed=83.3s
-Layer ( 2, 5)  iters= 18        residual=5.04e-13  |V-V*|<=3.08e-10  elapsed=93.1s
-Layer ( 3, 5)  iters= 17        residual=9.46e-13  |V-V*|<=3.43e-10  elapsed=102.8s
-Layer ( 4, 5)  iters= 18        residual=7.43e-13  |V-V*|<=3.70e-10  elapsed=113.2s
-Layer ( 5, 5)  iters= 17        residual=8.46e-13  |V-V*|<=4.01e-10  elapsed=118.1s
-Layer ( 1, 6)  iters= 17        residual=6.85e-13  |V-V*|<=4.26e-10  elapsed=127.1s
-Layer ( 2, 6)  iters= 17        residual=1.04e-12  |V-V*|<=4.64e-10  elapsed=136.5s
-Layer ( 3, 6)  iters= 18        residual=5.19e-13  |V-V*|<=4.83e-10  elapsed=146.7s
-Layer ( 4, 6)  iters= 17        residual=1.06e-12  |V-V*|<=5.22e-10  elapsed=156.6s
-Layer ( 5, 6)  iters= 18        residual=5.06e-13  |V-V*|<=5.40e-10  elapsed=166.7s
-Layer ( 6, 6)  iters= 17        residual=6.40e-13  |V-V*|<=5.63e-10  elapsed=171.5s
-Layer ( 1, 7)  iters= 17        residual=8.59e-13  |V-V*|<=5.95e-10  elapsed=180.5s
-Layer ( 2, 7)  iters= 18        residual=2.66e-13  |V-V*|<=6.04e-10  elapsed=190.6s
-Layer ( 3, 7)  iters= 18        residual=5.70e-13  |V-V*|<=6.25e-10  elapsed=200.8s
-Layer ( 4, 7)  iters= 18        residual=5.96e-13  |V-V*|<=6.47e-10  elapsed=211.1s
-Layer ( 5, 7)  iters= 18        residual=6.64e-13  |V-V*|<=6.71e-10  elapsed=221.9s
-Layer ( 6, 7)  iters= 17        residual=1.10e-12  |V-V*|<=7.11e-10  elapsed=231.9s
-Layer ( 7, 7)  iters= 17        residual=1.09e-12  |V-V*|<=7.51e-10  elapsed=236.9s
-Layer ( 1, 8)  iters= 17        residual=7.16e-13  |V-V*|<=7.77e-10  elapsed=245.9s
-Layer ( 2, 8)  iters= 18        residual=2.72e-13  |V-V*|<=7.87e-10  elapsed=256.0s
-Layer ( 3, 8)  iters= 18        residual=6.20e-13  |V-V*|<=8.10e-10  elapsed=266.6s
-Layer ( 4, 8)  iters= 18        residual=8.29e-13  |V-V*|<=8.40e-10  elapsed=277.0s
-Layer ( 5, 8)  iters= 18        residual=6.93e-13  |V-V*|<=8.65e-10  elapsed=287.7s
-Layer ( 6, 8)  iters= 18        residual=5.97e-13  |V-V*|<=8.87e-10  elapsed=298.1s
-Layer ( 7, 8)  iters= 18        residual=4.75e-13  |V-V*|<=9.05e-10  elapsed=308.4s
-Layer ( 8, 8)  iters= 17        residual=9.39e-13  |V-V*|<=9.39e-10  elapsed=313.4s
-Layer ( 1, 9)  iters= 18        residual=3.64e-13  |V-V*|<=9.52e-10  elapsed=323.2s
-Layer ( 2, 9)  iters= 18        residual=2.71e-13  |V-V*|<=9.62e-10  elapsed=333.1s
-Layer ( 3, 9)  iters= 18        residual=5.73e-13  |V-V*|<=9.83e-10  elapsed=343.3s
-Layer ( 4, 9)  iters= 18        residual=6.46e-13  |V-V*|<=1.01e-09  elapsed=353.6s
-Layer ( 5, 9)  iters= 18        residual=6.70e-13  |V-V*|<=1.03e-09  elapsed=363.8s
-Layer ( 6, 9)  iters= 18        residual=6.63e-13  |V-V*|<=1.06e-09  elapsed=374.2s
-Layer ( 7, 9)  iters= 18        residual=5.64e-13  |V-V*|<=1.08e-09  elapsed=384.7s
-Layer ( 8, 9)  iters= 18        residual=3.55e-13  |V-V*|<=1.09e-09  elapsed=395.0s
-Layer ( 9, 9)  iters= 17        residual=7.60e-13  |V-V*|<=1.12e-09  elapsed=399.9s
-Layer ( 1,10)  iters= 18        residual=3.07e-13  |V-V*|<=1.13e-09  elapsed=409.4s
-Layer ( 2,10)  iters= 18        residual=2.81e-13  |V-V*|<=1.14e-09  elapsed=419.4s
-Layer ( 3,10)  iters= 18        residual=4.19e-13  |V-V*|<=1.15e-09  elapsed=429.6s
-Layer ( 4,10)  iters= 18        residual=4.50e-13  |V-V*|<=1.17e-09  elapsed=439.8s
-Layer ( 5,10)  iters= 18        residual=3.99e-13  |V-V*|<=1.18e-09  elapsed=450.0s
-Layer ( 6,10)  iters= 17        residual=8.15e-13  |V-V*|<=1.21e-09  elapsed=459.7s
-Layer ( 7,10)  iters= 17        residual=8.99e-13  |V-V*|<=1.25e-09  elapsed=469.7s
-Layer ( 8,10)  iters= 17        residual=1.09e-12  |V-V*|<=1.29e-09  elapsed=479.7s
-Layer ( 9,10)  iters= 18        residual=3.35e-13  |V-V*|<=1.30e-09  elapsed=490.2s
-Layer (10,10)  iters= 17        residual=5.25e-13  |V-V*|<=1.32e-09  elapsed=495.1s
-Wrote refined float64 values to refined_normal.f64
+Layer ( 1, 1)  iters= 11        residual=1.08e-12  |V-V*|<=3.93e-11  elapsed=0.7s
+Layer ( 1, 2)  iters=  7        residual=2.87e-13  |V-V*|<=4.98e-11  elapsed=1.4s
+Layer ( 2, 2)  iters= 16        residual=8.21e-13  |V-V*|<=7.98e-11  elapsed=2.3s
+Layer ( 1, 3)  iters=  7        residual=6.77e-13  |V-V*|<=1.05e-10  elapsed=3.0s
+Layer ( 2, 3)  iters=  8        residual=3.72e-13  |V-V*|<=1.18e-10  elapsed=3.9s
+Layer ( 3, 3)  iters= 15        residual=6.42e-13  |V-V*|<=1.42e-10  elapsed=4.7s
+Layer ( 1, 4)  iters=  8        residual=2.25e-13  |V-V*|<=1.50e-10  elapsed=5.6s
+Layer ( 2, 4)  iters=  8        residual=8.51e-13  |V-V*|<=1.81e-10  elapsed=6.5s
+Layer ( 3, 4)  iters=  8        residual=5.96e-13  |V-V*|<=2.03e-10  elapsed=7.4s
+Layer ( 4, 4)  iters= 16        residual=4.56e-13  |V-V*|<=2.19e-10  elapsed=8.2s
+Layer ( 1, 5)  iters=  8        residual=4.25e-13  |V-V*|<=2.35e-10  elapsed=9.1s
+Layer ( 2, 5)  iters=  9        residual=2.25e-13  |V-V*|<=2.43e-10  elapsed=10.1s
+Layer ( 3, 5)  iters=  9        residual=2.38e-13  |V-V*|<=2.52e-10  elapsed=11.1s
+Layer ( 4, 5)  iters=  9        residual=2.47e-13  |V-V*|<=2.61e-10  elapsed=12.1s
+Layer ( 5, 5)  iters= 16        residual=4.49e-13  |V-V*|<=2.77e-10  elapsed=13.0s
+Layer ( 1, 6)  iters=  9        residual=1.96e-13  |V-V*|<=2.84e-10  elapsed=14.0s
+Layer ( 2, 6)  iters=  9        residual=2.74e-13  |V-V*|<=2.94e-10  elapsed=15.0s
+Layer ( 3, 6)  iters=  9        residual=2.66e-13  |V-V*|<=3.04e-10  elapsed=16.0s
+Layer ( 4, 6)  iters=  9        residual=2.20e-13  |V-V*|<=3.12e-10  elapsed=17.0s
+Layer ( 5, 6)  iters=  8        residual=8.15e-13  |V-V*|<=3.42e-10  elapsed=17.9s
+Layer ( 6, 6)  iters= 15        residual=1.01e-12  |V-V*|<=3.79e-10  elapsed=18.8s
+Layer ( 1, 7)  iters=  9        residual=2.61e-13  |V-V*|<=3.88e-10  elapsed=19.7s
+Layer ( 2, 7)  iters=  9        residual=2.21e-13  |V-V*|<=3.96e-10  elapsed=20.8s
+Layer ( 3, 7)  iters=  9        residual=2.06e-13  |V-V*|<=4.04e-10  elapsed=21.8s
+Layer ( 4, 7)  iters=  8        residual=8.21e-13  |V-V*|<=4.34e-10  elapsed=22.7s
+Layer ( 5, 7)  iters=  8        residual=8.02e-13  |V-V*|<=4.63e-10  elapsed=23.6s
+Layer ( 6, 7)  iters=  8        residual=6.65e-13  |V-V*|<=4.88e-10  elapsed=24.6s
+Layer ( 7, 7)  iters= 16        residual=4.75e-13  |V-V*|<=5.05e-10  elapsed=25.5s
+Layer ( 1, 8)  iters=  9        residual=2.18e-13  |V-V*|<=5.13e-10  elapsed=26.5s
+Layer ( 2, 8)  iters=  8        residual=6.27e-13  |V-V*|<=5.36e-10  elapsed=27.5s
+Layer ( 3, 8)  iters=  8        residual=8.55e-13  |V-V*|<=5.67e-10  elapsed=28.4s
+Layer ( 4, 8)  iters=  8        residual=8.30e-13  |V-V*|<=5.97e-10  elapsed=29.3s
+Layer ( 5, 8)  iters=  8        residual=6.99e-13  |V-V*|<=6.23e-10  elapsed=30.3s
+Layer ( 6, 8)  iters=  8        residual=4.86e-13  |V-V*|<=6.41e-10  elapsed=31.3s
+Layer ( 7, 8)  iters=  8        residual=5.96e-13  |V-V*|<=6.62e-10  elapsed=32.2s
+Layer ( 8, 8)  iters= 16        residual=3.04e-13  |V-V*|<=6.74e-10  elapsed=33.2s
+Layer ( 1, 9)  iters=  8        residual=7.21e-13  |V-V*|<=7.00e-10  elapsed=34.2s
+Layer ( 2, 9)  iters=  8        residual=4.06e-13  |V-V*|<=7.15e-10  elapsed=35.2s
+Layer ( 3, 9)  iters=  8        residual=5.88e-13  |V-V*|<=7.36e-10  elapsed=36.1s
+Layer ( 4, 9)  iters=  8        residual=6.44e-13  |V-V*|<=7.60e-10  elapsed=37.1s
+Layer ( 5, 9)  iters=  8        residual=6.49e-13  |V-V*|<=7.83e-10  elapsed=38.1s
+Layer ( 6, 9)  iters=  8        residual=4.18e-13  |V-V*|<=7.99e-10  elapsed=39.0s
+Layer ( 7, 9)  iters=  8        residual=5.35e-13  |V-V*|<=8.18e-10  elapsed=40.0s
+Layer ( 8, 9)  iters=  8        residual=5.48e-13  |V-V*|<=8.38e-10  elapsed=41.0s
+Layer ( 9, 9)  iters= 15        residual=7.40e-13  |V-V*|<=8.65e-10  elapsed=42.9s
+Layer ( 1,10)  iters=  8        residual=3.50e-13  |V-V*|<=8.78e-10  elapsed=45.2s
+Layer ( 2,10)  iters=  8        residual=2.40e-13  |V-V*|<=8.87e-10  elapsed=47.1s
+Layer ( 3,10)  iters=  8        residual=3.98e-13  |V-V*|<=9.01e-10  elapsed=49.7s
+Layer ( 4,10)  iters=  8        residual=5.02e-13  |V-V*|<=9.20e-10  elapsed=51.7s
+Layer ( 5,10)  iters=  8        residual=6.00e-13  |V-V*|<=9.42e-10  elapsed=53.7s
+Layer ( 6,10)  iters=  8        residual=3.80e-13  |V-V*|<=9.55e-10  elapsed=56.0s
+Layer ( 7,10)  iters=  8        residual=4.16e-13  |V-V*|<=9.71e-10  elapsed=58.3s
+Layer ( 8,10)  iters=  8        residual=5.33e-13  |V-V*|<=9.90e-10  elapsed=60.5s
+Layer ( 9,10)  iters=  8        residual=6.52e-13  |V-V*|<=1.01e-09  elapsed=62.8s
+Layer (10,10)  iters= 15        residual=4.51e-13  |V-V*|<=1.03e-09  elapsed=65.3s
 Phase 2: certifying decisions...
-V(start) = 0.637692577855  +/- 1.32e-09
-Max proven error |V - V*|: 1.32e-09
+V(start) = 0.637692577855  +/- 1.03e-09
+Max proven error |V - V*|: 1.03e-09
 Decisions checked: 28644000000
-  proven: unique optimum (gap > 2*err):       24735099455  (smallest gap 5.86e-11)
-  proven: exact tie (identical value forms):  3908744128
-  unresolved, computed gap exactly 0:         58
-  unresolved, 0 < gap <= 2*err:               156359
-      gap in [1e-9, 1e-8): 27733
-      gap in [1e-10, 1e-9): 72602
-      gap in [1e-11, 1e-10): 42436
+  proven: unique optimum (gap > 2*err):       24735122315  (smallest gap 7.95e-11)
+  proven: exact tie (identical value forms):  3908744134
+  unresolved, computed gap exactly 0:         52
+  unresolved, 0 < gap <= 2*err:               133499
+      gap in [1e-9, 1e-8): 11495
+      gap in [1e-10, 1e-9): 65814
+      gap in [1e-11, 1e-10): 42602
       gap in [1e-12, 1e-11): 10814
       gap in [1e-13, 1e-12): 2429
       gap in [1e-14, 1e-13): 341
       gap in [1e-15, 1e-14): 4
   (unresolved decisions: every candidate is within 2*err of optimal)
-Input table   : keeps differing from refined = 4767564, provably suboptimal = 4706923, max win-prob loss = 2.38e-04
-Done. Total time: 1132.5s
+Input table   : keeps differing from refined = 547856, provably suboptimal = 494715, max win-prob loss = 4.13e-05
+Done. Total time: 144.7s
