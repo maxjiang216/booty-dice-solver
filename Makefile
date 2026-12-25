@@ -14,7 +14,7 @@ cli: src/booty_dice_cli.cpp
 sim: src/booty_dice_sim.cpp
 	$(CXX) $(CXXFLAGS) -o sim src/booty_dice_sim.cpp
 
-solver_misere: src/booty_dice_solver_misere.cpp
+solver_misere: src/booty_dice_solver_misere.cpp src/booty_dice_solver.cpp
 	$(CXX) $(CXXFLAGS) -o solver_misere src/booty_dice_solver_misere.cpp
 
 sim_misere: src/booty_dice_sim_misere.cpp

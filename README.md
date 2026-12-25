@@ -6,8 +6,10 @@ Computes the exact optimal strategy for the 2-player board game **Booty Dice** v
 
 | Variant | First-mover win rate | Compute time | Iterations |
 |---------|---------------------|--------------|------------|
-| Normal  | **63.8%**           | ~3 min (4 cores) | 655 total layer-iters |
-| Misère  | **56.8%**           | ~1.7 min (4 cores) | 380 total layer-iters |
+| Normal  | **63.8%**           | ~14 s | 253 total layer-iters |
+| Misère  | **56.8%**           | ~10 s | 173 total layer-iters |
+
+Times are from an i7-12700H (20 threads) that was also busy with other jobs. Peak memory is ~185 MB.
 
 The 63.8% first-mover advantage is inherent to the game: going first lets you collect doubloons and attack before the opponent can respond. No equal starting-shield configuration reduces this below ~61.7%; starting the second player with 11 doubloons instead of 5 brings it to ~50.3%.
 
@@ -15,7 +17,7 @@ The 63.8% first-mover advantage is inherent to the game: going first lets you co
 
 ## Prerequisites
 
-- `g++` with C++17 support
+- `g++` with C++17 support, and a CPU with AVX2
 - OpenMP (`libgomp`, standard with GCC)
 
 ---
@@ -35,7 +37,7 @@ make clean        # remove compiled binaries (does NOT delete .bin tables)
 
 ---
 
-## Step 1 — Solve (run once, ~2–3 min each on 4 cores)
+## Step 1 — Solve (run once, well under a minute on 20 threads)
 
 ```bash
 ./solver           # writes booty_dice_optimal.bin  (~229 MB)
@@ -44,16 +46,16 @@ make clean        # remove compiled binaries (does NOT delete .bin tables)
 
 Progress is printed layer by layer (55 layers total). The solver uses all available CPU cores via OpenMP.
 
-### Optional — proven-optimal tables (~13 min each on 4 cores)
+### Optional — proven-optimal tables (~3 min each on 20 threads)
 
-The solver stops at a 1e-4 tolerance, which is close but not exact: some of its keep choices are provably suboptimal (by at most ~0.02% win probability). `./verify` re-solves in double precision, proves an error bound, certifies every decision, and can write a float64 table for the CLI:
+The solver stops at a 1e-4 tolerance, which is close but not exact: some of its keep choices are provably suboptimal (by at most ~0.004% win probability). `./verify` re-solves in double precision, proves an error bound, certifies every decision, and can write a float64 table for the CLI:
 
 ```bash
 ./verify booty_dice_optimal.bin --save-f64 booty_dice_optimal_f64.bin            # ~458 MB
 ./verify booty_dice_misere.bin --misere --save-f64 booty_dice_misere_f64.bin     # ~458 MB
 ```
 
-Add `--tight` for per-state error bounds (~5e-13 instead of ~1e-9; ~35 min each). See *Verification* in [SOLVER_NOTES.md](SOLVER_NOTES.md) for the method and results.
+Add `--tight` for per-state error bounds (~5e-13 instead of ~1e-9; ~6 min instead of ~3 on a busy 20-thread machine). See *Verification* in [SOLVER_NOTES.md](SOLVER_NOTES.md) for the method and results.
 
 ---
 
@@ -123,8 +125,8 @@ Each game is written to `game_001.txt`, `game_002.txt`, etc. in the current dire
 
 | File | Purpose |
 |------|---------|
-| `src/booty_dice_solver.cpp` | Normal game solver |
-| `src/booty_dice_solver_misere.cpp` | Misère solver |
+| `src/booty_dice_solver.cpp` | Solver (normal game by default) |
+| `src/booty_dice_solver_misere.cpp` | Misère build of the same solver |
 | `src/booty_dice_cli.cpp` | Interactive CLI advisor |
 | `src/booty_dice_sim.cpp` | Normal game simulator |
 | `src/booty_dice_sim_misere.cpp` | Misère game simulator |

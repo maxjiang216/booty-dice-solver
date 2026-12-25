@@ -79,14 +79,11 @@ T is a sparse 924×462 matrix (12,376 non-zeros, 2.9% dense). The solver never m
 
 ### Fast Turn Kernel
 
-The original implementation ran steps 2–5 literally (sparse matvecs plus a scan of every sub-keep of every roll), ~46 µs per state single-threaded. The current kernel computes the same values ~27× faster (~1.7 µs/state):
+The original implementation ran steps 2–5 literally (sparse matvecs plus a scan of every sub-keep of every roll). The current kernel gets the same values from a lattice of keeps:
 
-1. **Reroll one die at a time.** Keeps form a lattice under adding a die. Because dice are independent, `keep_ev[K] = (1/6) Σ_f keep_ev[K + e_f]`, evaluated from size-5 keeps down to the empty keep, with size-6 keeps holding the roll values. That's 462×6 adds instead of 12,376 multiply-adds.
-2. **Running max over sub-keeps.** `best[K] = max(keep_ev[K], max_f best[K − e_f])`, evaluated from small keeps up, gives `max_{K ⊆ d} keep_ev[K]` at every roll d in 923×6 maxes instead of 12,376 compare-and-branch steps.
-3. **Branch-free resolution.** Each combo's effect is precomputed as per-face parameters (gold, X loss, steal, cutlass, plank, shield, mutiny, shipwreck); Blackbeard's Curse becomes mutiny=2, shipwreck=5. Resolving a state is then min/subtract arithmetic with no early returns.
-4. **SIMD across states.** All of the above is identical for every state, so 16 states go through it together as two 8-wide float/int vectors (GCC vector extensions; AVX2 or wider).
-
-Over all 31M states of the converged table, the new kernel matches the original to within 5.5e-6 (float summation order), and both solvers reproduce the original per-layer iteration counts and V values exactly.
+1. **Reroll one die at a time.** Because dice are independent, `keep_ev[K] = (1/6) Σ_f keep_ev[K + e_f]`, evaluated from size-5 keeps down to the empty keep, with size-6 keeps holding the roll values.
+2. **Running max over sub-keeps.** `best[K] = max(keep_ev[K], max_f best[K − e_f])`, evaluated from small keeps up, gives `max_{K ⊆ d} keep_ev[K]` at every roll d.
+3. **SIMD across states.** 8 states go through it together. *Table layout* below explains how their successors are read without gathers.
 
 ---
 
@@ -122,7 +119,7 @@ Added Anderson acceleration to the Jacobi iteration within each layer. The idea:
 
 Compounding the problem: after many iterations with nearly-parallel residuals, the 10×10 Gram matrix `H[i][j] = ⟨f_i, f_j⟩` becomes near-singular. With our initial Tikhonov regularisation ε = 1e-10 vs diagonal entries H[i][i] ≈ 62, the relative regularisation was ~1.6×10⁻¹², effectively zero. This caused the mixing weights β to become numerically explosive (‖β‖₁ >> 1), making the mixed iterate far outside [0,1] before clamping, and breaking convergence.
 
-### Approach 4: Anderson(10) Fixed — Final Solver
+### Approach 4: Anderson(10) Fixed
 
 Three fixes:
 
@@ -134,43 +131,41 @@ Three fixes:
 
 **Result:** All 55 layers converge in 7–13 iterations each. Total compute: 172s on 4 cores with the fast turn kernel (originally 1,469s on 20 threads).
 
+### Approach 5: Alternating Pairs + Warm Start — Current Solver
+
+Three changes cut the work from 1,196 to about 480 evaluations of a lives pair (normal game):
+
+1. **Alternating updates.** With no life lost, a turn from (a,b) leads to (b,a) and back. For a ≠ b, a Jacobi sweep over both therefore runs two independent chains. Updating (a,b) first and then (b,a) from the fresh values composes two Bellman steps for the same cost. Only the (b,a) half is an unknown, so the Anderson history covers half as many states.
+2. **Warm start.** A new pair starts from `V(a-1,b) + V(a,b-1) - V(a-1,b-1)` instead of 0.5.
+3. **Shorter history.** With fewer iterations needed, depth 4 does as well as 10.
+
+**Tried, no gain:** Gauss-Seidel waves ordered by total doubloons (same sweep count, more barriers), and a fully unrolled turn DP (924 generated statements; within timing noise on all cores).
+
 ---
 
 ## Solver Architecture
 
-```
-main()
- ├─ build_dice_tables()          enumerate 462 combos, 924 keeps
- ├─ build_transition_matrix()    sparse T[keep → combo] with multinomial probs
- ├─ for each layer {a,b}:
- │   ├─ build lstates[]          flat list of (flat_index, State) for this layer
- │   └─ for iter = 0..MAX_ITERS:
- │       ├─ Jacobi sweep (OMP)   G_slot[i] = turn_values_batch(16 states, V)
- │       │                       F_slot[i] = G_slot[i] − V[idx]
- │       ├─ check convergence    max|F| < 1e-4 → break
- │       ├─ build Gram matrix    H[i][j] = ⟨F[slot_i], F[slot_j]⟩  (serial)
- │       ├─ aug_solve()          (p+1)×(p+1) Lagrange system, Gaussian elim
- │       └─ apply mix (OMP)      V[idx] = clamp(Σ β_j G[slot_j], 0, 1)
- └─ save V to booty_dice_optimal.bin
-```
+`src/booty_dice_solver.cpp` holds both variants; the misère file only sets `BOOTY_MISERE`, which swaps the two terminal values.
 
-**Memory layout:** Anderson history buffers are slot-major: `G_buf[slot * n + i]`. This gives sequential writes during the Jacobi sweep (one slot at a time) and acceptable scatter-gather during the mixing step.
+**Turn DP.** See *Fast Turn Kernel* above. It runs in place on a single 29 KB array of 8-lane vectors, which stays in L1. The first roll of the turn needs only the empty keep, so it is one 462-term dot product.
 
-**OpenMP:** the Jacobi sweep is the bottleneck (462 V lookups + ~11K vector ops per 16-state batch), parallelised over batches. The Anderson Gram-matrix dot products are parallelised too. Each layer iteration for a 620K-state layer takes ~0.3s on 4 cores.
+**Table layout.** The solver stores `1 - V`. For each (l1, l2, d1, d2) it stores a triangle of rows s1, each with s2 = 0..30-s1 plus 6 copies of the last entry. The mover's shields only shift the column being read, and the copies implement the war-chest limit. States with consecutive s1 therefore read consecutive floats: plain vector loads, no gathers and no per-state index arithmetic. Finished games are loads from constant rows.
+
+**Batching.** For fixed s2 there are 31-s2 valid s1 values. Leftovers of runs with lengths n and 32-n share a vector, so 496 shield pairs fill exactly 62 vectors.
+
+**Memory.** ~185 MB peak: 163 MB table + 14 MB Anderson history + small tables. The output file is expanded to the full 31×31 layout one lives pair at a time.
 
 ---
 
-## Convergence Data (Normal Game)
+## Convergence and Accuracy
 
-| Layer | Iters | Notes |
-|-------|-------|-------|
-| (1,1) | 7 | Hardest per-state layer (ρ ≈ 0.999), Anderson rescues it |
-| (1,b) b=2..10 | 8–12 | High ρ because P1 avoids W; Anderson ≈ 10× speedup |
-| (a,b) a≥2 | 11–13 | Moderate ρ, converges smoothly |
-| (10,10) | 12 | Largest layer (620K states), low ρ ≈ 0.18 for life changes |
-| **Total** | **655** | Across all 55 layers |
+| | Normal | Misère |
+|---|---|---|
+| Layer iterations | 253 (previously 655) | 173 (previously 380) |
+| Max error vs. a 1e-6 solve | 7e-5 (previously 3.7e-4) | 8e-6 (previously 2.4e-4) |
+| Mean error | 8e-7 (previously 1.2e-5) | 8e-8 (previously 6.5e-5) |
 
-Misère converged faster (380 total iters, 4–10 per layer) because optimal misère play seeks life-loss, increasing the probability of transitions that exit the current layer.
+The convergence threshold is still 1e-4 on the largest residual. Results do not depend on the thread count.
 
 ---
 
@@ -182,10 +177,10 @@ Misère converged faster (380 total iters, 4–10 per layer) because optimal mis
 
 | | Normal | Misère |
 |---|---|---|
-| V(start) | 0.637692577855 ± 1.3e-9 | 0.568262763853 ± 1.1e-9 |
-| Max \|V − V*\| | 1.32e-9 | 1.07e-9 |
+| V(start) | 0.637692577855 ± 1.0e-9 | 0.568262763853 ± 5.9e-10 |
+| Max \|V − V*\| | 1.03e-9 | 5.85e-10 |
 
-The float32 solver tolerance (1e-4) leaves V(start) off by ~1.5e-5 / ~3e-5.
+The float32 solver leaves V(start) off by less than 2e-6 in both variants.
 
 **Decision certificates.** For each of the 28.6B decisions per variant (every state × every roll seen after the 1st or 2nd throw), the verifier checks one of:
 1. *Unique optimum:* the best keep beats every other keep by more than 2·|V − V*|.
@@ -193,9 +188,9 @@ The float32 solver tolerance (1e-4) leaves V(start) off by ~1.5e-5 / ~3e-5.
 
 | | Normal | Misère |
 |---|---|---|
-| Unique optimum | 24,735,099,455 | 27,610,615,584 |
-| Exact tie | 3,908,744,128 | 969,668,174 |
-| Unresolved (all candidates within 2·err of optimal) | 156,417 | 63,716,242 |
+| Unique optimum | 24,735,122,315 | 27,625,152,749 |
+| Exact tie | 3,908,744,134 | 969,682,284 |
+| Unresolved (all candidates within 2·err of optimal) | 133,551 | 49,164,967 |
 
 Most unresolved misère cases have gaps of 1e-13 to 1e-20. These are probably ties between *different* successor states that have equal value, which the identical-form test cannot detect.
 
@@ -204,9 +199,17 @@ Most unresolved misère cases have gaps of 1e-13 to 1e-20. These are probably ti
 2. bounds the error per state by the fixed point of e = r + B(e). Here B is the error-propagation operator: the largest expected successor error over all keep strategies, computed with the same DP. True errors satisfy err ≤ r + B(err) and B is a contraction within a layer, so any e with e ≥ r + B(e) bounds the error. The verifier solves for e with Anderson mixing, inflates it, and accepts it only after checking that inequality on every state (otherwise it falls back to the layer bound);
 3. uses each state's largest successor bound as its decision margin.
 
+The `--tight` figures below are from the previous solver's tables and verifier.
+
 Normal game (`logs/verify_normal_tight.log`): |V − V*| ≤ 5.2e-13 everywhere, so V(start) = 0.637692577855 ± 4.9e-13. Unresolved decisions drop from 156,417 to **557**, all with gaps of 1e-15 to 1e-12.
 
 Misère (`logs/verify_misere_tight.log`): |V − V*| ≤ 5.6e-13, so V(start) = 0.568262763853 ± 5.3e-13. Unresolved decisions drop from 63,716,242 to **5,130,588**: 191,676 with computed gap exactly 0 and 4,938,912 with gaps of 1e-18 to 1e-12. These likely need equal-value (rather than identical-form) tie arguments.
+
+**How it is made fast.** The verifier shares no code with the solvers, so that a solver bug cannot hide itself.
+- *Table layout:* rows of opponent shields are padded with copies of their last entry, so states with consecutive own shields read consecutive table entries. No gathers or per-state index arithmetic.
+- *Alternating sweeps:* (a,b) is updated from (b,a) and then (b,a) from the fresh (a,b), which composes two Bellman steps for the cost of one sweep over both.
+- *Anderson scaling:* residuals are scaled to unit norm before regularising. They span 7 orders of magnitude, and regularising them unscaled drowns the newest ones and stalls convergence near 1e-11.
+- *Tie proofs:* form hashes are computed 4 states at a time, and only for batches where some gap is within the margin.
 
 *The 58 zero-gap cases* were all decisions after the 2nd throw. In each, the top two keeps had identical forms (a proven tie), and a third keep trailed by 1.5e-11 to 1.75e-9, inside the old margin. The ties come from no-op dice:
 - With the opponent at **0 doubloons**, Jolly Roger steals nothing and Shipwreck (X≥3) takes nothing. On rolls like XXXXJS, keeping XXX+J and keeping XXXX are interchangeable (51 cases).
@@ -214,9 +217,9 @@ Misère (`logs/verify_misere_tight.log`): |V − V*| ≤ 5.6e-13, so V(start) = 
 
 With the tighter bounds, the third keep is proven worse, and all 58 are proven exact ties.
 
-**Audit of the shipped float32 tables.** Choices made from the solver's tables (tolerance 1e-4) are provably suboptimal in 4,706,923 normal decisions (max loss 2.4e-4 win probability) and 364,566,925 misère decisions (max loss 1.8e-4). Rounding the refined values to float32 still leaves 61K / 4.7M provably wrong choices (loss ≤ 4e-8). Proven-correct advice therefore needs double-precision values. `./verify --save-f64` writes them (format version 2 below), and `./cli` reads them and marks each piece of advice that is proven optimal.
+**Audit of the shipped float32 tables.** Choices made from the solver's tables (tolerance 1e-4) are provably suboptimal in 494,715 normal decisions (max loss 4.1e-5 win probability) and 30,826,771 misère decisions (max loss 6.0e-6). (The previous solver: 4.7M and 364.6M.) Rounding the refined values to float32 still leaves 61K / 4.7M provably wrong choices (loss ≤ 4e-8). Proven-correct advice therefore needs double-precision values. `./verify --save-f64` writes them (format version 2 below), and `./cli` reads them and marks each piece of advice that is proven optimal.
 
-The float32 fresh-roll probabilities in `T_sparse` sum to 1 + ~1e-8. The verifier computes them exactly instead; otherwise the residual floors at ~1e-8 on near-certain-win states.
+The verifier computes fresh-roll probabilities in double. In float32 they sum to 1 + ~1e-8, which would floor the residual at ~1e-8 on near-certain-win states.
 
 ---
 
@@ -313,8 +316,14 @@ The subtlest reversal: **Jolly Roger is bad in misère** — you're taking doubl
 
 ## Compute Environment
 
-- Machine: 4-core x86-64 (AVX-512 capable), Linux
+- Machine: i7-12700H (20 threads), Linux
 - Compiler: g++ -O3 -std=c++17 -march=native -fopenmp
-- Normal solver: 172s (~2.9 min), 655 total layer-iters (originally 1,469s on 20 threads)
-- Misère solver: 102s (~1.7 min), 380 total layer-iters (originally 948s on 20 threads)
-- RAM peak: ~700 MB (229 MB V-table + ~50 MB Anderson buffers + misc)
+- Timings below were taken back-to-back while other jobs kept the machine busy, so they are upper bounds:
+
+| | Previous (PR #1) | Current |
+|---|---|---|
+| Normal, wall / CPU time | 87.9 s / 1,172 s | 13.9 s / 169 s |
+| Misère, wall / CPU time | 54.3 s / 706 s | 10.0 s / 121 s |
+| Peak RAM | 303 MB | 184 MB |
+
+The original solver took 1,469 s (normal) and 948 s (misère).
