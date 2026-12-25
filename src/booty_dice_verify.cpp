@@ -17,495 +17,690 @@
  * Usage: ./verify booty_dice_optimal.bin [--misere] [--save-f64 refined.bin]
  *   --save-f64 writes the refined values as a version-2 (float64) table that
  *   records the variant and the proven error bound; ./cli reads it.
+ *
+ * This file deliberately shares no code with the solvers.
  */
 
 #include <algorithm>
-#include <array>
-#include <omp.h>
-#include <cassert>
-#include <chrono>
 #include <cmath>
-#include <cstring>
+#include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <new>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
+
+#include <immintrin.h>
+#include <omp.h>
 
 // -------------------------------------------------------------------------
 // CONSTANTS
 // -------------------------------------------------------------------------
 
-static constexpr int MAX_LIVES     = 10;
-static constexpr int WIN_DOUBLOONS = 25;  // reach this to win
-static constexpr int MAX_DOUBLOONS = 25;  // state stores 0..24
-static constexpr int MAX_SHIELDS   = 30;  // total in supply
-static constexpr int NUM_FACES     = 6;
-static constexpr int NUM_DICE      = 6;
+static constexpr int MAX_SHIELDS = 30;  // total in supply
+static constexpr int NUM_FACES   = 6;
+static constexpr int NUM_DICE    = 6;
 
-// Flat array dimensions: L[10] x L[10] x D[25] x D[25] x S[31] x S[31]
-static constexpr int DIM_L = MAX_LIVES;
-static constexpr int DIM_D = MAX_DOUBLOONS;
-static constexpr int DIM_S = MAX_SHIELDS + 1;  // 31
-
-static constexpr long long TOTAL_STATES =
-    (long long)DIM_L * DIM_L * DIM_D * DIM_D * DIM_S * DIM_S;
+static constexpr int DIM_L  = 10;               // lives 1..10, stored as 0..9
+static constexpr int DIM_D  = 25;               // doubloons 0..24; reaching 25 ends the game
+static constexpr int DIM_S  = MAX_SHIELDS + 1;  // shields 0..30
+static constexpr int DIM_DD = DIM_D * DIM_D;    // doubloon pairs
 
 static constexpr double REFINE_THRESH  = 1e-12;  // target Bellman residual
 static constexpr int    MAX_ITERATIONS = 300;
 static constexpr double RHO = 0.97262363;         // >= (215/216)^6, see header
 static constexpr double FP_SLACK = 1e-13;         // allowance for double rounding
 
-// Dice faces
-static constexpr int F_D = 0;  // Doubloon
-static constexpr int F_X = 1;  // X Marks the Spot
-static constexpr int F_J = 2;  // Jolly Roger
-static constexpr int F_C = 3;  // Cutlass
-static constexpr int F_W = 4;  // Walk the Plank
-static constexpr int F_S = 5;  // Shield
+// Dice faces: Doubloon, X Marks the Spot, Jolly Roger, Cutlass, Walk the Plank, Shield
+enum { F_D, F_X, F_J, F_C, F_W, F_S };
+
+static constexpr int NUM_COMBOS = 462;  // full 6-dice rolls
+static constexpr int NUM_KEEPS  = 924;  // multisets of 0..6 dice
+
+static bool misere = false;
 
 // -------------------------------------------------------------------------
-// STATE INDEXING
+// SIMD TYPES
 // -------------------------------------------------------------------------
 
-struct State {
-    int l1, l2;  // my_lives-1, opp_lives-1 (0..9)
-    int d1, d2;  // my_doubloons, opp_doubloons (0..24)
-    int s1, s2;  // my_shields, opp_shields (0..30)
+static constexpr int LANES = 4;  // AVX2: 4 x 64 bits
+typedef double    vd __attribute__((vector_size(8 * LANES)));
+typedef long long vl __attribute__((vector_size(8 * LANES)));
+typedef unsigned long long vu __attribute__((vector_size(8 * LANES)));
+
+static inline vd vmax(vd a, vd b) { return (vd)_mm256_max_pd((__m256d)a, (__m256d)b); }
+static inline vd vmin(vd a, vd b) { return (vd)_mm256_min_pd((__m256d)a, (__m256d)b); }
+template <class V>
+static inline V select(vl mask, V yes, V no) {
+    return (V)_mm256_blendv_pd((__m256d)no, (__m256d)yes, (__m256d)mask);
+}
+static inline int lane_bits(vl mask) { return _mm256_movemask_pd((__m256d)mask); }
+
+// -------------------------------------------------------------------------
+// TABLES
+// -------------------------------------------------------------------------
+//
+// Layout: [l1][l2][d1][d2], then a triangle of rows s1 = 0..30, each holding
+// s2 = 0..30-s1 followed by ROW_PAD copies of its last entry.
+//
+// A turn from (.., s1, s2) reads row s1' = s2 - absorbed at column
+// s2' = min(s1 + shields rolled, 30 - s1'). The padding performs that min, so
+// states with consecutive s1 read consecutive entries with plain vector loads.
+
+static constexpr int ROW_PAD = NUM_DICE;
+static constexpr int BLOCK   = DIM_S * (DIM_S + 1) / 2 + DIM_S * ROW_PAD;  // one doubloon pair
+static constexpr int PAIR    = DIM_DD * BLOCK;                             // one lives pair
+
+// Constant rows in front of the table stand for finished games. Vector loads
+// may touch a few entries around a row; those lanes are always discarded.
+static constexpr int ROW_WIN     = 16;   // the mover won the normal game
+static constexpr int ROW_LOSS    = 80;   // the mover died
+static constexpr int TABLE_START = 144;
+static constexpr size_t TABLE_SIZE = TABLE_START + (size_t)DIM_L * DIM_L * PAIR + 64;
+
+static int row_start[DIM_S];
+
+static inline int cell(int d1, int d2, int s1, int s2) {
+    return (d1 * DIM_D + d2) * BLOCK + row_start[s1] + s2;
+}
+
+template <class T>
+class Table {
+public:
+    // win_entry / loss_entry: contents of the rows for finished games.
+    void allocate(T win_entry, T loss_entry) {
+        size_t bytes = (TABLE_SIZE * sizeof(T) + 63) & ~(size_t)63;
+        data_.reset(static_cast<T*>(std::aligned_alloc(64, bytes)));
+        if (!data_) throw std::bad_alloc();
+        #pragma omp parallel for schedule(static)
+        for (size_t i = 0; i < TABLE_SIZE; ++i) data_.get()[i] = T(0);
+        std::fill_n(data_.get(), 64, win_entry);
+        std::fill_n(data_.get() + ROW_LOSS - 16, 64, loss_entry);
+    }
+    bool     empty() const { return !data_; }
+    T*       data()        { return data_.get(); }
+    const T* data()  const { return data_.get(); }
+    T*       pair(int l1, int l2)       { return data() + pair_offset(l1, l2); }
+    const T* pair(int l1, int l2) const { return data() + pair_offset(l1, l2); }
+
+    static size_t pair_offset(int l1, int l2) {
+        return TABLE_START + (size_t)(l1 * DIM_L + l2) * PAIR;
+    }
+
+private:
+    struct Free { void operator()(void* p) const { std::free(p); } };
+    std::unique_ptr<T[], Free> data_;
 };
 
-inline long long state_index(const State& s) {
-    return ((((((long long)s.l1 * DIM_L + s.l2) * DIM_D + s.d1) * DIM_D + s.d2)
-             * DIM_S + s.s1) * DIM_S + s.s2);
-}
-
-inline State index_to_state(long long idx) {
-    State s;
-    s.s2 = idx % DIM_S; idx /= DIM_S;
-    s.s1 = idx % DIM_S; idx /= DIM_S;
-    s.d2 = idx % DIM_D; idx /= DIM_D;
-    s.d1 = idx % DIM_D; idx /= DIM_D;
-    s.l2 = idx % DIM_L; idx /= DIM_L;
-    s.l1 = (int)idx;
-    return s;
-}
-
-inline bool state_valid(const State& s) {
-    return s.s1 >= 0 && s.s2 >= 0 && s.s1 + s.s2 <= MAX_SHIELDS;
-}
-
-inline State flip_state(const State& s) {
-    return {s.l2, s.l1, s.d2, s.d1, s.s2, s.s1};
-}
-
-// -------------------------------------------------------------------------
-// DICE COMBO / KEEP ENUMERATION
-// -------------------------------------------------------------------------
-
-struct DiceCombo { int c[NUM_FACES]; };  // counts per face, sum = 0..NUM_DICE
-
-static std::vector<DiceCombo> all_combos;  // 462: full 6-dice rolls
-static std::vector<DiceCombo> all_keeps;   // 924: sub-multisets (0..6 dice)
-
-// Encode a combo as a base-7 integer (max count per face = 6)
-inline int combo_key(const DiceCombo& c) {
-    return ((((c.c[0]*7 + c.c[1])*7 + c.c[2])*7 + c.c[3])*7 + c.c[4])*7 + c.c[5];
-}
-
-static int combo_key_map[7*7*7*7*7*7];
-static int keep_key_map[7*7*7*7*7*7];
-
-void enumerate_multisets(int face, int budget, DiceCombo& cur,
-                         bool exact, std::vector<DiceCombo>& out) {
-    if (face == NUM_FACES) {
-        if (!exact || budget == 0) out.push_back(cur);
-        return;
+// Refresh the padding copies of one doubloon block.
+template <class T>
+static void pad_rows(T* block) {
+    for (int s1 = 0; s1 < DIM_S; ++s1) {
+        T* end = block + row_start[s1] + DIM_S - s1;
+        std::fill_n(end, ROW_PAD, end[-1]);
     }
-    int limit = budget;
-    for (int k = 0; k <= limit; ++k) {
+}
+
+// Value tables hold V(S), the win probability of the player to move at S. The
+// player who just moved gets 1 - V, so the rows for finished games hold 1 - result.
+template <class T>
+static void allocate_values(Table<T>& t) {
+    const T mover_won = misere ? T(0) : T(1);
+    t.allocate(T(1) - mover_won, mover_won);
+}
+
+// -------------------------------------------------------------------------
+// KEEP LATTICE
+// -------------------------------------------------------------------------
+//
+// Keeps form a lattice under adding/removing one die. Rerolling dice one at a
+// time gives keep_ev[K] = (1/6) Σ_f keep_ev[K + e_f], and the best keep within
+// a roll d is a running max over K - e_f.
+
+struct DiceCombo { int c[NUM_FACES]; };  // counts per face
+
+static std::vector<DiceCombo> keeps;    // all multisets of 0..6 dice, lexicographic
+static int keep_size[NUM_KEEPS];
+static int combo_keep[NUM_COMBOS];      // keep index of each full roll
+static double roll_prob[NUM_COMBOS];    // P(fresh roll of 6 dice == combo)
+static int    roll_ways[NUM_COMBOS];    // the same, times 6^6
+
+// Keeps are referred to by their byte offset in an array of vectors.
+static_assert(NUM_KEEPS * sizeof(vd) <= 65536, "byte offsets must fit uint16_t");
+template <class V>
+static inline V& at(V* array, unsigned byte_ofs) {
+    return *reinterpret_cast<V*>(reinterpret_cast<char*>(array) + byte_ofs);
+}
+
+struct AddStep { uint16_t keep, child[NUM_FACES]; };   // child[f] = keep + e_f
+static std::vector<AddStep> add_steps;                 // sizes 5..0: children first
+struct SubStep { uint16_t keep, parent[NUM_FACES]; };  // the existing keep - e_f
+struct SubRun  { int begin, end, num_parents; };       // steps with equally many parents
+static std::vector<SubStep> sub_steps;                 // sizes 1..6: parents first
+static std::vector<SubRun>  sub_runs;
+
+// A chain is the keeps that differ only in c_f, by increasing c_f. face_chains[f]
+// holds the chains of at least two keeps, longest first. Taking running maxima along
+// the chains of one face at a time merges two disjoint sets at each step (they differ
+// in c_f), so the top two values stay exact without comparing ids.
+struct Chain { int length; uint16_t keep[NUM_DICE + 1]; };  // keep indices
+static std::vector<Chain> face_chains[NUM_FACES];
+static std::vector<uint16_t> sub_keeps[NUM_COMBOS];  // every keep K ⊆ combo d
+
+static void enumerate_keeps(int face, int budget, DiceCombo& cur) {
+    if (face == NUM_FACES) { keeps.push_back(cur); return; }
+    for (int k = 0; k <= budget; ++k) {
         cur.c[face] = k;
-        enumerate_multisets(face + 1, budget - k, cur, exact, out);
+        enumerate_keeps(face + 1, budget - k, cur);
     }
     cur.c[face] = 0;
 }
 
-void build_dice_tables() {
-    memset(combo_key_map, -1, sizeof(combo_key_map));
-    memset(keep_key_map,  -1, sizeof(keep_key_map));
-
+static void build_lattice() {
     DiceCombo tmp{};
-    enumerate_multisets(0, NUM_DICE, tmp, true,  all_combos);  // exact 6
-    enumerate_multisets(0, NUM_DICE, tmp, false, all_keeps);   // 0..6
+    enumerate_keeps(0, NUM_DICE, tmp);
+    if ((int)keeps.size() != NUM_KEEPS) throw std::logic_error("bad keep count");
 
-    assert((int)all_combos.size() == 462);
-    assert((int)all_keeps.size()  == 924);
-
-    for (int i = 0; i < (int)all_combos.size(); ++i)
-        combo_key_map[combo_key(all_combos[i])] = i;
-    for (int i = 0; i < (int)all_keeps.size(); ++i)
-        keep_key_map[combo_key(all_keeps[i])] = i;
-
-    std::cout << "Dice combos: " << all_combos.size()
-              << "  Keep sub-multisets: " << all_keeps.size() << std::endl;
-}
-
-// -------------------------------------------------------------------------
-// SPARSE TRANSITION MATRIX
-// -------------------------------------------------------------------------
-
-struct SparseEntry { int di; float prob; };
-static std::vector<std::vector<SparseEntry>> T_sparse;  // T_sparse[ki]
-static int empty_keep_idx = -1;
-
-void build_transition_matrix() {
-    int nc = (int)all_combos.size();
-    int nk = (int)all_keeps.size();
-
-    // Build dense first, then sparsify
-    std::vector<std::vector<float>> T(nk, std::vector<float>(nc, 0.0f));
-
-    for (int ki = 0; ki < nk; ++ki) {
-        const DiceCombo& keep = all_keeps[ki];
-        int kept = 0;
-        for (int f = 0; f < NUM_FACES; ++f) kept += keep.c[f];
-        int reroll = NUM_DICE - kept;
-
-        long long total = 1;
-        for (int i = 0; i < reroll; ++i) total *= NUM_FACES;
-
-        for (long long outcome = 0; outcome < total; ++outcome) {
-            DiceCombo result = keep;
-            long long tmp = outcome;
-            for (int r = 0; r < reroll; ++r) {
-                result.c[tmp % NUM_FACES]++;
-                tmp /= NUM_FACES;
-            }
-            int ci = combo_key_map[combo_key(result)];
-            if (ci >= 0) T[ki][ci] += 1.0f;
-        }
-        float denom = (float)total;
-        for (int ci = 0; ci < nc; ++ci) T[ki][ci] /= denom;
-    }
-
-    // Convert to sparse
-    T_sparse.resize(nk);
-    long long nnz = 0;
-    for (int ki = 0; ki < nk; ++ki) {
-        for (int ci = 0; ci < nc; ++ci) {
-            if (T[ki][ci] > 0.0f) {
-                T_sparse[ki].push_back({ci, T[ki][ci]});
-                ++nnz;
-            }
+    auto key = [](const DiceCombo& k) {
+        int r = 0;
+        for (int c : k.c) r = r * 7 + c;
+        return r;
+    };
+    std::vector<int> index_of(7*7*7*7*7*7, -1);
+    std::vector<int> by_size[NUM_DICE + 1];
+    int nc = 0;
+    static constexpr int fact[NUM_DICE + 1] = {1, 1, 2, 6, 24, 120, 720};
+    for (int k = 0; k < NUM_KEEPS; ++k) {
+        index_of[key(keeps[k])] = k;
+        for (int c : keeps[k].c) keep_size[k] += c;
+        by_size[keep_size[k]].push_back(k);
+        if (keep_size[k] == NUM_DICE) {
+            int ways = fact[NUM_DICE];
+            for (int c : keeps[k].c) ways /= fact[c];
+            roll_ways[nc] = ways;
+            roll_prob[nc] = ways / 46656.0;
+            combo_keep[nc++] = k;
         }
     }
+    if (nc != NUM_COMBOS) throw std::logic_error("bad combo count");
 
-    // Find empty keep (all zeros = roll all 6 dice)
-    DiceCombo empty{};
-    empty_keep_idx = keep_key_map[combo_key(empty)];
-    assert(empty_keep_idx >= 0);
-
-    std::cout << "Transition matrix: " << nnz << " non-zeros ("
-              << std::fixed << std::setprecision(1)
-              << 100.0 * nnz / ((long long)nk * nc) << "% dense)" << std::endl;
+    auto neighbour = [&](int k, int f, int delta) {
+        DiceCombo t = keeps[k];
+        t.c[f] += delta;
+        return index_of[key(t)];
+    };
+    auto byte_ofs = [](int k) { return (uint16_t)(k * sizeof(vd)); };
+    for (int sz = NUM_DICE - 1; sz >= 0; --sz)
+        for (int k : by_size[sz]) {
+            AddStep s{byte_ofs(k), {}};
+            for (int f = 0; f < NUM_FACES; ++f) s.child[f] = byte_ofs(neighbour(k, f, +1));
+            add_steps.push_back(s);
+        }
+    for (int sz = 1; sz <= NUM_DICE; ++sz)
+        for (int np = 1; np <= NUM_FACES; ++np) {
+            const int begin = (int)sub_steps.size();
+            for (int k : by_size[sz]) {
+                SubStep s{byte_ofs(k), {}};
+                int n = 0;
+                for (int f = 0; f < NUM_FACES; ++f)
+                    if (keeps[k].c[f] > 0) s.parent[n++] = byte_ofs(neighbour(k, f, -1));
+                if (n == np) sub_steps.push_back(s);
+            }
+            const int end = (int)sub_steps.size();
+            if (end > begin) sub_runs.push_back({begin, end, np});
+        }
+    for (int f = 0; f < NUM_FACES; ++f) {
+        for (int k = 0; k < NUM_KEEPS; ++k) {
+            if (keeps[k].c[f] > 0 || keep_size[k] == NUM_DICE) continue;
+            Chain ch{NUM_DICE - keep_size[k] + 1, {}};
+            for (int n = 0; n < ch.length; ++n) ch.keep[n] = (uint16_t)neighbour(k, f, n);
+            face_chains[f].push_back(ch);
+        }
+        std::stable_sort(face_chains[f].begin(), face_chains[f].end(),
+                         [](const Chain& x, const Chain& y) { return x.length > y.length; });
+    }
+    for (int i = 0; i < NUM_COMBOS; ++i)
+        for (int k = 0; k < NUM_KEEPS; ++k) {
+            bool sub = true;
+            for (int f = 0; f < NUM_FACES; ++f)
+                sub &= keeps[k].c[f] <= keeps[combo_keep[i]].c[f];
+            if (sub) sub_keeps[i].push_back((uint16_t)k);
+        }
 }
 
 // -------------------------------------------------------------------------
 // DICE RESOLUTION
 // -------------------------------------------------------------------------
-
-// Each combo's effect reduced to per-face parameters, so resolution becomes
-// branch-free min/subtract arithmetic that vectorizes across states.
 //
 // Resolution order (see SOLVER_NOTES.md): Doubloon (win at >= 25), X Marks
 // (X < 3), Jolly Roger, Cutlass (win if opponent dies), Walk the Plank (W < 3),
 // Shield, Mutiny (W >= 3), Shipwreck (X >= 3). Blackbeard's Curse overrides
 // everything; it is encoded as mutiny = 2 (opponent loses 2 lives) and
 // ship = 5 (opponent gives up to 5 doubloons), which yields the same result.
-struct ComboEffect { int gold, xlose, steal, cut, plank, shield, mutiny, ship; };
-static ComboEffect effects[462];
+//
+// The successor's table position splits into a doubloon part and a lives/shields
+// part. A win by either decides the game before the mover can die.
 
-void build_effects() {
-    for (int di = 0; di < (int)all_combos.size(); ++di) {
-        const int* c = all_combos[di].c;
-        ComboEffect& e = effects[di];
+struct ComboEffect { int gold, xlose, steal, cut, plank, shield, mutiny, ship; };
+static ComboEffect effects[NUM_COMBOS];
+
+static constexpr int DOUBLOON_WIN = -1;
+static int doubloon_ofs[DIM_DD][NUM_COMBOS];  // DOUBLOON_WIN, or offset within a lives pair
+
+static void build_effects() {
+    for (int i = 0; i < NUM_COMBOS; ++i) {
+        const int* c = keeps[combo_keep[i]].c;
+        ComboEffect& e = effects[i];
         if (c[F_D]==1 && c[F_X]==1 && c[F_J]==1 && c[F_C]==1 && c[F_W]==1 && c[F_S]==1) {
             e = {0, 0, 0, 0, 0, 0, 2, 5};
-            continue;
+        } else {
+            e.gold   = 2 * c[F_D];
+            e.xlose  = c[F_X] < 3 ? 2 * c[F_X] : 0;
+            e.steal  = 2 * c[F_J];
+            e.cut    = c[F_C];
+            e.plank  = c[F_W] < 3 ? c[F_W] : 0;
+            e.shield = c[F_S];
+            e.mutiny = c[F_W] >= 3 ? c[F_W] - 2 : 0;
+            e.ship   = c[F_X] >= 3 ? c[F_X] : 0;
         }
-        e.gold   = 2 * c[F_D];
-        e.xlose  = c[F_X] < 3 ? 2 * c[F_X] : 0;
-        e.steal  = 2 * c[F_J];
-        e.cut    = c[F_C];
-        e.plank  = c[F_W] < 3 ? c[F_W] : 0;
-        e.shield = c[F_S];
-        e.mutiny = c[F_W] >= 3 ? c[F_W] - 2 : 0;
-        e.ship   = c[F_X] >= 3 ? c[F_X] : 0;
+        for (int d1 = 0; d1 < DIM_D; ++d1)
+        for (int d2 = 0; d2 < DIM_D; ++d2) {
+            int md = d1 + e.gold, od = d2;
+            bool win = md >= DIM_D;
+            md -= std::min(md, e.xlose);
+            int st = std::min(od, e.steal);
+            md += st;
+            od -= st;
+            win |= md >= DIM_D;
+            od -= std::min(od, e.ship);
+            doubloon_ofs[d1 * DIM_D + d2][i] = win ? DOUBLOON_WIN : (od * DIM_D + md) * BLOCK;
+        }
     }
 }
 
-// -------------------------------------------------------------------------
-// KEEP LATTICE
-// -------------------------------------------------------------------------
+// Lives/shields part for one lives pair, by opponent shields s2.
+struct LivesOffsets {
+    int ofs [DIM_S][NUM_COMBOS];  // table offset for s1 = 0, or ROW_WIN / ROW_LOSS
+    int last[DIM_S][NUM_COMBOS];  // offset of the last real (unpadded) entry of that row
+    int mask[DIM_S][NUM_COMBOS];  // -1 to add the doubloon offset, 0 if the game ended
 
-// Keeps form a lattice under adding/removing one die. Rerolling dice one at a
-// time gives keep_ev[K] = (1/6) Σ_f keep_ev[K + e_f], and the best keep within
-// a roll d is a running max over K - e_f. Both replace the 12,376-entry
-// sparse transition matrix and subset scans with ~6 ops per keep.
-static int add_child[924][NUM_FACES];   // K + e_f  (unused when |K| == 6)
-static int sub_parent[924][NUM_FACES];  // K - e_f  (K itself when c_f == 0)
-static int combo_keep[462];             // keep index of the full 6-dice combo
-static std::vector<int> keeps_by_size[NUM_DICE + 1];
-static double roll_prob[462];           // P(fresh roll of 6 dice == combo), exact
-// face_steps[f] = (K, K - e_f) for keeps with c_f > 0, smallest keeps first.
-// Taking the running max one face at a time merges two disjoint sets at each
-// step (they differ in c_f), so the top two values stay exact without ids.
-static std::vector<std::pair<int, int>> face_steps[NUM_FACES];
-static std::vector<int> sub_keeps[462];  // every keep K ⊆ combo d
-
-void build_lattice() {
-    for (int ki = 0; ki < (int)all_keeps.size(); ++ki) {
-        const DiceCombo& k = all_keeps[ki];
-        int sz = 0;
-        for (int f = 0; f < NUM_FACES; ++f) sz += k.c[f];
-        keeps_by_size[sz].push_back(ki);
-        for (int f = 0; f < NUM_FACES; ++f) {
-            DiceCombo t = k; t.c[f]++;
-            add_child[ki][f] = sz < NUM_DICE ? keep_key_map[combo_key(t)] : -1;
-            t = k; t.c[f]--;
-            sub_parent[ki][f] = k.c[f] > 0 ? keep_key_map[combo_key(t)] : ki;
+    LivesOffsets(int l1, int l2) {
+        for (int s2 = 0; s2 < DIM_S; ++s2)
+        for (int i = 0; i < NUM_COMBOS; ++i) {
+            const ComboEffect& e = effects[i];
+            int ab = std::min(s2, e.cut), os = s2 - ab;
+            int ol = l2 + 1 - (e.cut - ab) - e.mutiny;
+            int ml = l1 + 1 - e.plank;
+            bool over = ol <= 0 || ml <= 0;
+            mask[s2][i] = over ? 0 : -1;
+            if (over) {
+                ofs[s2][i] = last[s2][i] = ol <= 0 ? ROW_WIN : ROW_LOSS;
+            } else {
+                int row = (int)Table<double>::pair_offset(ol - 1, ml - 1) + row_start[os];
+                ofs[s2][i]  = row + e.shield;
+                last[s2][i] = row + MAX_SHIELDS - os;
+            }
         }
     }
-    for (int di = 0; di < (int)all_combos.size(); ++di)
-        combo_keep[di] = keep_key_map[combo_key(all_combos[di])];
-    // Multinomial 6! / prod(c_f!) / 6^6 in double; the float32 T_sparse
-    // probabilities sum to 1 + ~1e-8, which would floor the residual there.
-    static const int fact[NUM_DICE + 1] = {1, 1, 2, 6, 24, 120, 720};
-    for (int di = 0; di < (int)all_combos.size(); ++di) {
-        int ways = fact[NUM_DICE];
-        for (int f = 0; f < NUM_FACES; ++f) ways /= fact[all_combos[di].c[f]];
-        roll_prob[di] = ways / 46656.0;
+};
+
+// Successor offsets for one doubloon pair: lives and doubloon parts combined.
+struct BlockOffsets {
+    alignas(64) int ofs [DIM_S][NUM_COMBOS];
+    alignas(64) int last[DIM_S][NUM_COMBOS];
+
+    void build(int dd, const LivesOffsets& lives) {
+        const int* d = doubloon_ofs[dd];
+        for (int s2 = 0; s2 < DIM_S; ++s2)
+            for (int i = 0; i < NUM_COMBOS; ++i) {
+                int add = d[i] & lives.mask[s2][i];
+                ofs[s2][i]  = d[i] == DOUBLOON_WIN ? ROW_WIN : lives.ofs[s2][i] + add;
+                last[s2][i] = d[i] == DOUBLOON_WIN ? ROW_WIN : lives.last[s2][i] + add;
+            }
     }
-    for (int f = 0; f < NUM_FACES; ++f)
-        for (int sz = 1; sz <= NUM_DICE; ++sz)
-            for (int ki : keeps_by_size[sz])
-                if (all_keeps[ki].c[f] > 0) face_steps[f].push_back({ki, sub_parent[ki][f]});
-    for (int di = 0; di < (int)all_combos.size(); ++di)
-        for (int ki = 0; ki < (int)all_keeps.size(); ++ki) {
-            bool ok = true;
-            for (int f = 0; f < NUM_FACES; ++f)
-                if (all_keeps[ki].c[f] > all_combos[di].c[f]) { ok = false; break; }
-            if (ok) sub_keeps[di].push_back(ki);
-        }
-}
+};
 
 // -------------------------------------------------------------------------
-// WITHIN-TURN DP IN DOUBLE (SIMD across states)
+// BATCHING
 // -------------------------------------------------------------------------
+//
+// For fixed s2, the valid s1 values form a run of length 31-s2. Each run is cut
+// into full vectors, and the leftovers of runs with lengths n and 32-n complete
+// each other, so every lane of every batch is a distinct valid state.
 
-static constexpr int LANES = 4;              // doubles per vector (AVX2)
-static constexpr int NV    = 4;              // vectors per batch
-static constexpr int BATCH = LANES * NV;
+struct Batch {
+    int split;       // lanes < split belong to run a, the rest to run b
+    int s2a, s1a;    // lane l < split:  s1 = s1a + l
+    int s2b, s1b;    // lane l >= split: s1 = s1b + l
+    vl  mask_b;
+    int cell[LANES]; // position of each lane's state within its doubloon block
+};
+static constexpr int NUM_BATCHES = DIM_S * (DIM_S + 1) / 2 / LANES;
+static std::vector<Batch> batches;
 
-typedef double    vd __attribute__((vector_size(8 * LANES)));
-typedef long long vl __attribute__((vector_size(8 * LANES)));
-static inline vd vmax(vd a, vd b) { return a > b ? a : b; }
-static inline vd vmin(vd a, vd b) { return a < b ? a : b; }
-static inline vl vmin(vl a, vl b) { return a < b ? a : b; }
-
-struct LayerState { long long idx; State s; };
-
-static bool misere = false;
-
-static constexpr long long NEXT_WIN = -1, NEXT_LOSS = -2;
-
-// Fills E[combo_keep[di]] with the end value of every final roll, reading
-// next-state values from V (float or double table). If NI is given, it also
-// records the successor: its V-table index, or NEXT_WIN / NEXT_LOSS.
-// With as_error, V holds error bounds instead: the end value is the
-// successor's bound, and 0 for terminal outcomes (which are exact).
-template <class VT>
-void end_values(const LayerState* ls, int cnt, const VT* V, vd (*E)[NV],
-                vl (*NI)[NV] = nullptr, bool as_error = false) {
-    vl ml[NV], ol[NV], md[NV], od[NV], ms[NV], os[NV];
-    for (int v = 0; v < NV; ++v)
+static void build_batches() {
+    auto add = [](int split, int s2a, int s1a, int s2b, int s1b) {
+        Batch b{split, s2a, s1a, s2b, s1b, {}, {}};
         for (int l = 0; l < LANES; ++l) {
-            int i = v * LANES + l;
-            const State& s = ls[i < cnt ? i : 0].s;
-            ml[v][l] = s.l1 + 1; ol[v][l] = s.l2 + 1;
-            md[v][l] = s.d1;     od[v][l] = s.d2;
-            ms[v][l] = s.s1;     os[v][l] = s.s2;
+            bool a = l < split;
+            b.mask_b[l] = a ? 0 : -1;
+            b.cell[l] = row_start[(a ? s1a : s1b) + l] + (a ? s2a : s2b);
         }
-    const double win_val = misere ? 0.0 : 1.0;
-    for (int di = 0; di < (int)all_combos.size(); ++di) {
-        const ComboEffect& c = effects[di];
-        vd* e = E[combo_keep[di]];
-        for (int v = 0; v < NV; ++v) {
-            vl m_d = md[v] + c.gold;
-            vl win = m_d >= WIN_DOUBLOONS;
-            m_d -= vmin(m_d, vl{} + c.xlose);
-            vl st = vmin(od[v], vl{} + c.steal);
-            m_d += st;
-            vl o_d = od[v] - st;
-            vl ab  = vmin(os[v], vl{} + c.cut);
-            vl o_s = os[v] - ab;
-            vl wc  = MAX_SHIELDS - ms[v] - o_s;
-            vl o_l = ol[v] - (c.cut - ab);
-            win |= o_l <= 0;
-            vl m_l = ml[v] - c.plank;
-            vl m_s = ms[v] + vmin(wc, vl{} + c.shield);
-            o_l -= c.mutiny;
-            o_d -= vmin(o_d, vl{} + c.ship);
-            win |= (m_d >= WIN_DOUBLOONS) | (o_l <= 0);
-            vl loss = (m_l <= 0) & ~win;
-            vl idx = ((((((o_l - 1) * DIM_L + (m_l - 1)) * DIM_D + o_d) * DIM_D + m_d)
-                       * DIM_S + o_s) * DIM_S + m_s);
-            if (NI)
-                NI[combo_keep[di]][v] = win != 0 ? vl{} + NEXT_WIN
-                                      : loss != 0 ? vl{} + NEXT_LOSS : idx;
-            idx = (win | loss) != 0 ? vl{} : idx;
-            vd g;
-            for (int l = 0; l < LANES; ++l) g[l] = (double)V[idx[l]];
-            vd r = as_error ? g : 1.0 - g;
-            r = win  != 0 ? vd{} + (as_error ? 0.0 : win_val)       : r;
-            r = loss != 0 ? vd{} + (as_error ? 0.0 : 1 - win_val)   : r;
-            e[v] = r;
-        }
+        batches.push_back(b);
+    };
+    auto add_full = [&](int s2) {
+        for (int s1 = 0; s1 + LANES <= DIM_S - s2; s1 += LANES) add(LANES, s2, s1, s2, s1);
+    };
+    for (int s2 = 0; s2 <= 15; ++s2) {
+        int len = DIM_S - s2, partner_len = 32 - len, partner_s2 = DIM_S - partner_len;
+        add_full(s2);
+        if (partner_s2 == s2) continue;  // length 16: no leftovers
+        add_full(partner_s2);
+        int rest = len % LANES;
+        if (rest) add(rest, s2, len - rest, partner_s2, partner_len / LANES * LANES - rest);
     }
+
+    std::vector<int> seen(BLOCK, 0);
+    for (const Batch& b : batches) for (int c : b.cell) seen[c]++;
+    for (int s1 = 0; s1 < DIM_S; ++s1)
+        for (int s2 = 0; s2 < DIM_S - s1; ++s2)
+            if (seen[row_start[s1] + s2] != 1) throw std::logic_error("bad batch cover");
+    if ((int)batches.size() != NUM_BATCHES) throw std::logic_error("bad batch count");
+}
+
+static inline vd load4(const double* p) { return (vd)_mm256_loadu_pd(p); }
+static inline vd load4(const float* p)  { return (vd)_mm256_cvtps_pd(_mm_loadu_ps(p)); }
+
+// Calls f(i, entries) with the table entries of the successors after final roll i.
+template <class T, class F>
+static inline void for_successors(const Batch& b, const BlockOffsets& bo, const T* table, F f) {
+    const int* oa = bo.ofs[b.s2a];
+    const T*   ta = table + b.s1a;
+    if (b.split == LANES) {
+        for (int i = 0; i < NUM_COMBOS; ++i) f(i, load4(ta + oa[i]));
+    } else {
+        const int* ob = bo.ofs[b.s2b];
+        const T*   tb = table + b.s1b;
+        for (int i = 0; i < NUM_COMBOS; ++i)
+            f(i, select(b.mask_b, load4(tb + ob[i]), load4(ta + oa[i])));
+    }
+}
+
+// E[full roll] = value of ending the turn there, for the player who moved.
+template <class T>
+static inline void end_values(const Batch& b, const BlockOffsets& bo, const T* table, vd* E) {
+    for_successors(b, bo, table, [&](int i, vd v) { E[combo_keep[i]] = 1.0 - v; });
 }
 
 // keep_ev[K] = mean over next die face of keep_ev[K + e_f]
-static inline void average_down(vd (*E)[NV]) {
-    for (int sz = NUM_DICE - 1; sz >= 0; --sz)
-        for (int ki : keeps_by_size[sz]) {
-            const int* ch = add_child[ki];
-            for (int v = 0; v < NV; ++v)
-                E[ki][v] = ((E[ch[0]][v] + E[ch[1]][v]) + (E[ch[2]][v] + E[ch[3]][v])
-                          + (E[ch[4]][v] + E[ch[5]][v])) * (1.0 / 6.0);
+static inline void average_down(vd* E) {
+    const vd sixth = vd{} + 1.0 / 6.0;
+    for (const AddStep& s : add_steps) {
+        const uint16_t* c = s.child;
+        at(E, s.keep) = ((at(E, c[0]) + at(E, c[1])) + (at(E, c[2]) + at(E, c[3]))
+                       + (at(E, c[4]) + at(E, c[5]))) * sixth;
+    }
+}
+
+// E[K] = best value over all sub-keeps of K
+template <int NUM_PARENTS>
+static inline void best_subkeep_run(vd* E, const SubRun& run) {
+    for (int i = run.begin; i < run.end; ++i) {
+        const SubStep& s = sub_steps[i];
+        vd best = at(E, s.keep);
+        #pragma GCC unroll 6
+        for (int j = 0; j < NUM_PARENTS; ++j) best = vmax(best, at(E, s.parent[j]));
+        at(E, s.keep) = best;
+    }
+}
+static inline void best_subkeep(vd* E) {
+    for (const SubRun& run : sub_runs) {
+        switch (run.num_parents) {
+            case 1: best_subkeep_run<1>(E, run); break;
+            case 2: best_subkeep_run<2>(E, run); break;
+            case 3: best_subkeep_run<3>(E, run); break;
+            case 4: best_subkeep_run<4>(E, run); break;
+            case 5: best_subkeep_run<5>(E, run); break;
+            case 6: best_subkeep_run<6>(E, run); break;
         }
+    }
 }
 
-static inline void start_value(vd (*E)[NV], int cnt, double* out) {
-    vd acc[NV] = {};
-    for (int di = 0; di < (int)all_combos.size(); ++di) {
-        const vd* e = E[combo_keep[di]];
-        double p = roll_prob[di];
-        for (int v = 0; v < NV; ++v) acc[v] += p * e[v];
+// -------------------------------------------------------------------------
+// WITHIN-TURN DP
+// -------------------------------------------------------------------------
+
+enum class Op {
+    VALUE,  // Bellman operator T(V)
+    ERROR,  // error propagation B(e): the largest expected successor error over all
+            // keep strategies. Entries are bounds; finished games have error 0.
+};
+
+// Applies the operator to one doubloon block, writing table layout with padding.
+template <Op op>
+static void apply_block(int dd, const LivesOffsets& lives, const double* table, double* out) {
+    alignas(64) static thread_local vd E[NUM_KEEPS];
+    static thread_local BlockOffsets bo;
+    bo.build(dd, lives);
+    for (const Batch& b : batches) {
+        if (op == Op::VALUE) end_values(b, bo, table, E);
+        else for_successors(b, bo, table, [&](int i, vd e) { E[combo_keep[i]] = e; });
+        for (int pass = 0; pass < 2; ++pass) {
+            average_down(E);
+            best_subkeep(E);
+        }
+        vd acc[4] = {};
+        for (int i = 0; i < NUM_COMBOS; ++i) acc[i % 4] += roll_prob[i] * E[combo_keep[i]];
+        vd res = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+        for (int l = 0; l < LANES; ++l) out[b.cell[l]] = res[l];
     }
-    for (int i = 0; i < cnt; ++i) out[i] = acc[i / LANES][i % LANES];
+    pad_rows(out);
 }
 
-// Bellman operator T(V) for up to BATCH states (same DP as the solver).
-// With as_error it is the error-propagation operator B(e): the largest
-// expected successor error over all keep strategies.
-void bellman_batch(const LayerState* ls, int cnt, const double* V, double* out,
-                   bool as_error = false) {
-    alignas(64) static thread_local vd E[924][NV];
-    end_values(ls, cnt, V, E, nullptr, as_error);
-    for (int pass = 0; pass < 2; ++pass) {
-        average_down(E);
-        for (int sz = 1; sz <= NUM_DICE; ++sz)
-            for (int ki : keeps_by_size[sz]) {
-                const int* p = sub_parent[ki];
-                for (int v = 0; v < NV; ++v)
-                    E[ki][v] = vmax(vmax(vmax(E[ki][v], E[p[0]][v]), vmax(E[p[1]][v], E[p[2]][v])),
-                                    vmax(vmax(E[p[3]][v], E[p[4]][v]), E[p[5]][v]));
-            }
+// out[] = operator applied to every state of a lives pair, plus add[] if given.
+template <Op op>
+static void apply_pair(const LivesOffsets& lives, const double* table, double* out,
+                       const double* add = nullptr) {
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int dd = 0; dd < DIM_DD; ++dd) {
+        const size_t o = (size_t)dd * BLOCK;
+        apply_block<op>(dd, lives, table, out + o);
+        if (add) for (int i = 0; i < BLOCK; ++i) out[o + i] += add[o + i];
     }
-    start_value(E, cnt, out);
 }
 
 // T(V)(s) in long double (64-bit mantissa) for one state, so the residual
 // |T(V) - V| is measured with rounding error ~1e-17 instead of ~1e-15.
-static long double turn_value_ld(const State& s, const double* V) {
-    static thread_local long double E[924];
-    static const int fact[NUM_DICE + 1] = {1, 1, 2, 6, 24, 120, 720};
-    const long double win_val = misere ? 0.0L : 1.0L;
-    for (int di = 0; di < (int)all_combos.size(); ++di) {
-        const ComboEffect& c = effects[di];
-        int ml = s.l1 + 1, ol = s.l2 + 1, md = s.d1, od = s.d2, ms = s.s1, os = s.s2;
-        int m_d = md + c.gold;
-        bool win = m_d >= WIN_DOUBLOONS;
-        m_d -= std::min(m_d, c.xlose);
-        int st = std::min(od, c.steal);
-        m_d += st;
-        int o_d = od - st;
-        int ab = std::min(os, c.cut);
-        int o_s = os - ab;
-        int wc = MAX_SHIELDS - ms - o_s;
-        int o_l = ol - (c.cut - ab);
-        win |= o_l <= 0;
-        int m_l = ml - c.plank;
-        int m_s = ms + std::min(wc, c.shield);
-        o_l -= c.mutiny;
-        o_d -= std::min(o_d, c.ship);
-        win |= (m_d >= WIN_DOUBLOONS) || (o_l <= 0);
-        bool loss = (m_l <= 0) && !win;
-        long double r;
-        if (win) r = win_val;
-        else if (loss) r = 1.0L - win_val;
-        else r = 1.0L - (long double)V[state_index(State{o_l - 1, m_l - 1, o_d, m_d, o_s, m_s})];
-        E[combo_keep[di]] = r;
-    }
+static long double turn_value_ld(const BlockOffsets& bo, int s1, int s2, const double* V) {
+    static thread_local long double E[NUM_KEEPS];
+    for (int i = 0; i < NUM_COMBOS; ++i)
+        E[combo_keep[i]] = 1.0L - (long double)V[bo.ofs[s2][i] + s1];
     for (int pass = 0; pass < 2; ++pass) {
-        for (int sz = NUM_DICE - 1; sz >= 0; --sz)
-            for (int ki : keeps_by_size[sz]) {
-                const int* ch = add_child[ki];
-                long double acc = 0;
-                for (int f = 0; f < NUM_FACES; ++f) acc += E[ch[f]];
-                E[ki] = acc / 6.0L;
+        auto val = [](unsigned byte_ofs) -> long double& { return E[byte_ofs / sizeof(vd)]; };
+        for (const AddStep& s : add_steps) {
+            long double acc = 0;
+            for (int f = 0; f < NUM_FACES; ++f) acc += val(s.child[f]);
+            val(s.keep) = acc / 6.0L;
+        }
+        for (const SubRun& run : sub_runs)
+            for (int i = run.begin; i < run.end; ++i) {
+                long double& best = val(sub_steps[i].keep);
+                for (int j = 0; j < run.num_parents; ++j) best = std::max(best, val(sub_steps[i].parent[j]));
             }
-        for (int sz = 1; sz <= NUM_DICE; ++sz)
-            for (int ki : keeps_by_size[sz])
-                for (int f = 0; f < NUM_FACES; ++f) E[ki] = std::max(E[ki], E[sub_parent[ki][f]]);
     }
     long double acc = 0;
-    for (int di = 0; di < (int)all_combos.size(); ++di) {
-        int ways = fact[NUM_DICE];
-        for (int f = 0; f < NUM_FACES; ++f) ways /= fact[all_combos[di].c[f]];
-        acc += (long double)ways * E[combo_keep[di]];
-    }
+    for (int i = 0; i < NUM_COMBOS; ++i) acc += (long double)roll_ways[i] * E[combo_keep[i]];
     return acc / 46656.0L;
 }
 
-// Per-decision detail for one batch. Round 0 = keep after the 2nd throw
-// (one reroll left), round 1 = keep after the 1st throw (two rerolls left).
-// For roll d (keep index k of the full combo): B1 = best keep value,
-// B2 = runner-up over a different keep, ID = argmax keep, KE = every keep's value.
-struct Decisions {
-    vd E[924][NV];
-    vd KE[2][924][NV];
-    vd B1[2][924][NV];
-    vd B2[2][924][NV];
-    vl ID[2][924][NV];
-    vl NI[924][NV];  // successor of each final roll (size-6 keeps only)
+static double max_abs_diff(const double* a, const double* b) {
+    double m = 0.0;
+    #pragma omp parallel for schedule(static) reduction(max:m)
+    for (int i = 0; i < PAIR; ++i) m = std::max(m, std::fabs(a[i] - b[i]));
+    return m;
+}
+
+// -------------------------------------------------------------------------
+// ANDERSON MIXING
+// -------------------------------------------------------------------------
+
+static constexpr int M_AA = 10;
+
+static void solve_linear(double* A, double* b, int n) {
+    for (int col = 0; col < n; ++col) {
+        int piv = col;
+        for (int row = col+1; row < n; ++row)
+            if (std::fabs(A[row*n+col]) > std::fabs(A[piv*n+col])) piv = row;
+        if (piv != col) {
+            for (int j = 0; j < n; ++j) std::swap(A[col*n+j], A[piv*n+j]);
+            std::swap(b[col], b[piv]);
+        }
+        if (std::fabs(A[col*n+col]) < 1e-300) continue;
+        for (int row = col+1; row < n; ++row) {
+            double fac = A[row*n+col] / A[col*n+col];
+            for (int j = col; j < n; ++j) A[row*n+j] -= fac * A[col*n+j];
+            b[row] -= fac * b[col];
+        }
+    }
+    for (int col = n-1; col >= 0; --col) {
+        if (std::fabs(A[col*n+col]) < 1e-300) { b[col] = 0.0; continue; }
+        b[col] /= A[col*n+col];
+        for (int row = 0; row < col; ++row) b[row] -= A[row*n+col] * b[col];
+    }
+}
+
+// History of the last M_AA evaluations g(x) and residuals g(x) - x of one lives pair.
+class Anderson {
+public:
+    Anderson() : g_((size_t)M_AA * PAIR), f_((size_t)M_AA * PAIR) {}
+
+    void    reset()  { count_ = 0; }
+    double* next_g() { return g(count_ % M_AA); }
+
+    // Given g(x) in next_g(), returns the residual max|g(x) - x|.
+    double residual(const double* x) {
+        const double* gn = next_g();
+        double* fn = f(count_ % M_AA);
+        double m = 0.0;
+        #pragma omp parallel for schedule(static) reduction(max:m)
+        for (int i = 0; i < PAIR; ++i) {
+            fn[i] = gn[i] - x[i];
+            m = std::max(m, std::fabs(fn[i]));
+        }
+        return m;
+    }
+
+    // Accepts the evaluation and sets x to the mixed iterate, clamped to [0, 1].
+    void mix(double* x) {
+        ++count_;
+        const int p = std::min(count_, M_AA);
+        double beta[M_AA + 1] = {};
+        solve_weights(p, beta);
+        #pragma omp parallel for schedule(static)
+        for (int dd = 0; dd < DIM_DD; ++dd) {
+            const size_t o = (size_t)dd * BLOCK;
+            double acc[BLOCK] = {};
+            for (int j = 0; j < p; ++j) {
+                const double* gj = g(j) + o;
+                for (int i = 0; i < BLOCK; ++i) acc[i] += beta[j] * gj[i];
+            }
+            for (int i = 0; i < BLOCK; ++i) x[o + i] = std::min(1.0, std::max(0.0, acc[i]));
+        }
+    }
+
+private:
+    double* g(int slot) { return g_.data() + (size_t)slot * PAIR; }
+    double* f(int slot) { return f_.data() + (size_t)slot * PAIR; }
+
+    void solve_weights(int p, double* beta) {
+        const int n = p + 1;
+        double A[(M_AA+1)*(M_AA+1)] = {};
+        // Reduce in block order, so that results do not depend on thread scheduling.
+        std::vector<double> dots((size_t)DIM_DD * p * p);
+        #pragma omp parallel for schedule(static)
+        for (int dd = 0; dd < DIM_DD; ++dd)
+            for (int i = 0; i < p; ++i)
+                for (int j = i; j < p; ++j) {
+                    const double* fi = f(i) + (size_t)dd * BLOCK;
+                    const double* fj = f(j) + (size_t)dd * BLOCK;
+                    double dot = 0.0;
+                    #pragma omp simd reduction(+:dot)
+                    for (int k = 0; k < BLOCK; ++k) dot += fi[k] * fj[k];
+                    dots[((size_t)dd * p + i) * p + j] = dot;
+                }
+        for (int dd = 0; dd < DIM_DD; ++dd)
+            for (int i = 0; i < p; ++i)
+                for (int j = i; j < p; ++j) A[i*n+j] += dots[((size_t)dd * p + i) * p + j];
+
+        // Solve for the weights of the residuals scaled to unit norm. The residuals span
+        // up to 7 orders of magnitude, so regularising the unscaled system would drown
+        // the newest ones and stall convergence.
+        double scale[M_AA], min_norm = INFINITY;
+        for (int i = 0; i < p; ++i) {
+            scale[i] = 1.0 / std::sqrt(std::max(A[i*n+i], 1e-300));
+            min_norm = std::min(min_norm, 1.0 / scale[i]);
+        }
+        for (int i = 0; i < p; ++i) {
+            for (int j = i; j < p; ++j) A[j*n+i] = A[i*n+j] = A[i*n+j] * scale[i] * scale[j];
+            A[i*n+i] += 1e-12;
+            A[i*n+p] = A[p*n+i] = scale[i] * min_norm;
+        }
+        beta[p] = min_norm;
+        solve_linear(A, beta, n);
+        for (int j = 0; j < p; ++j) beta[j] *= scale[j];
+        double l1 = 0.0;
+        for (int j = 0; j < p; ++j) l1 += std::fabs(beta[j]);
+        if (!(l1 <= 20.0)) {  // unstable: use the newest evaluation only
+            std::fill(beta, beta + p, 0.0);
+            beta[(count_ - 1) % M_AA] = 1.0;
+        }
+    }
+
+    std::vector<double> g_, f_;
+    int count_ = 0;
 };
 
-template <class VT>
-void decide_batch(const LayerState* ls, int cnt, const VT* V, Decisions& D) {
-    end_values(ls, cnt, V, D.E, D.NI);
-    for (int r = 0; r < 2; ++r) {
-        average_down(D.E);
-        auto& KE = D.KE[r]; auto& B1 = D.B1[r]; auto& B2 = D.B2[r]; auto& ID = D.ID[r];
-        for (int ki = 0; ki < 924; ++ki)
-            for (int v = 0; v < NV; ++v) {
-                KE[ki][v] = B1[ki][v] = D.E[ki][v];
-                B2[ki][v] = vd{} - 1.0;
-                ID[ki][v] = vl{} + ki;
-            }
-        for (int f = 0; f < NUM_FACES; ++f)
-            for (auto [ki, pk] : face_steps[f])
-                for (int v = 0; v < NV; ++v) {
-                    vd a1 = B1[ki][v], a2 = B2[ki][v], b1 = B1[pk][v], b2 = B2[pk][v];
-                    vl m = b1 > a1;
-                    B1[ki][v] = m != 0 ? b1 : a1;
-                    ID[ki][v] = m != 0 ? ID[pk][v] : ID[ki][v];
-                    B2[ki][v] = vmax(vmin(a1, b1), vmax(a2, b2));
-                }
-        for (int ki : keeps_by_size[NUM_DICE])
-            for (int v = 0; v < NV; ++v) D.E[ki][v] = B1[ki][v];
+// -------------------------------------------------------------------------
+// LAYERS
+// -------------------------------------------------------------------------
+
+// A layer is the lives pairs (a,b) and (b,a). A turn without a life lost leads
+// from one to the other, so for a != b neither refers to itself.
+struct Layer {
+    int a, b;                         // 0-based, a <= b
+    std::vector<LivesOffsets> lives;  // of (a,b) and, if different, (b,a)
+
+    Layer(int a_, int b_) : a(a_), b(b_) {
+        lives.emplace_back(a, b);
+        if (a != b) lives.emplace_back(b, a);
     }
+    int count() const { return (int)lives.size(); }
+    template <class T> T* pair(Table<T>& t, int q) const { return q ? t.pair(b, a) : t.pair(a, b); }
+};
+
+// Solves x = add + op(x) on a layer, updating (a,b) and then (b,a) from the fresh
+// values, with Anderson mixing on the latter. Stops once the residual is below
+// thresh. Whoever calls this must measure or check the result itself.
+template <Op op>
+static int solve_layer(const Layer& layer, Table<double>& t, const double* const add[2],
+                       double thresh, int max_iters, Anderson& mixer) {
+    const int q = layer.count() - 1;
+    double* x = layer.pair(t, q);
+    mixer.reset();
+    for (int iter = 1; iter <= max_iters; ++iter) {
+        if (q) apply_pair<op>(layer.lives[0], t.data(), layer.pair(t, 0), add[0]);
+        apply_pair<op>(layer.lives[q], t.data(), mixer.next_g(), add[q]);
+        // On convergence x stays as it is: (a,b) was just computed from it.
+        if (mixer.residual(x) < thresh) return iter;
+        mixer.mix(x);
+    }
+    return max_iters;
 }
 
 // -------------------------------------------------------------------------
@@ -523,34 +718,114 @@ void decide_batch(const LayerState* ls, int cnt, const VT* V, Decisions& D) {
 // P = 2^61 - 1, and a form hashes to its weighted sum. Distinct forms collide
 // with probability 1/P per comparison (Schwartz-Zippel); two independent
 // seeds make that 1/P^2 ~ 2e-37.
+//
+// Weights are scaled by 6^6 per reroll to stay integers. The scale is the same for
+// all forms that are compared, so equality is unaffected.
 static constexpr uint64_t PRIME = (1ULL << 61) - 1;
 static constexpr int NSEED = 2;
+static constexpr uint64_t DOM_CONST = 1, DOM_STATE = 2, DOM_OPAQUE = 3;
 
-static inline uint64_t addm(uint64_t a, uint64_t b) {
-    uint64_t s = a + b;
-    return s >= PRIME ? s - PRIME : s;
+// Any x < 2^64 to the canonical representative in [0, PRIME).
+static inline vu reduce(vu x) {
+    x = (x & PRIME) + (x >> 61);
+    return select((vl)x >= (vl{} + (long long)PRIME), x - PRIME, x);
 }
-static inline uint64_t subm(uint64_t a, uint64_t b) { return a >= b ? a - b : a + PRIME - b; }
-static inline uint64_t mulm(uint64_t a, uint64_t b) {
-    unsigned __int128 z = (unsigned __int128)a * b;
-    uint64_t lo = (uint64_t)z & PRIME, hi = (uint64_t)(z >> 61);
-    return addm(lo, hi);
+static inline vu mul32(vu a, vu b) {  // product of the low 32 bits
+    return (vu)_mm256_mul_epu32((__m256i)a, (__m256i)b);
 }
-static uint64_t powm(uint64_t a, uint64_t e) {
-    uint64_t r = 1;
-    for (; e; e >>= 1, a = mulm(a, a)) if (e & 1) r = mulm(r, a);
-    return r;
+static inline vu mul_small(vu x, uint64_t c) {  // x < PRIME, c < 2^16
+    vu cc = vu{} + c;
+    vu lo = mul32(x, cc), hi = mul32(x >> 32, cc);
+    // hi * 2^32 = (hi >> 29) * 2^61 + (hi mod 2^29) * 2^32, and 2^61 = 1.
+    return reduce(lo + (hi >> 29) + ((hi & ((1ULL << 29) - 1)) << 32));
 }
-static inline uint64_t mix64(uint64_t x) {  // splitmix64 finaliser
+template <class U>
+static inline U mix64(U x) {  // splitmix64 finaliser
     x += 0x9E3779B97F4A7C15ULL;
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
     x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
     return x ^ (x >> 31);
 }
-static inline uint64_t atom_hash(uint64_t domain, uint64_t id, int seed) {
-    return mix64(mix64(domain * 0x51ED27F1ULL + seed) ^ id) % PRIME;
+static inline uint64_t domain_key(uint64_t domain, int seed) {
+    return mix64<uint64_t>(domain * 0x51ED27F1ULL + seed);
 }
-static constexpr uint64_t DOM_CONST = 1, DOM_STATE = 2, DOM_OPAQUE = 3;
+static inline uint64_t atom_hash(uint64_t domain, uint64_t id, int seed) {
+    return mix64<uint64_t>(domain_key(domain, seed) ^ id) % PRIME;
+}
+
+// Hashes of the forms of all keeps, for one batch and one reroll at a time.
+class FormHashes {
+public:
+    // Forms of the final rolls: 1 - V*(successor), or a constant.
+    void load_final_rolls(const Batch& b, const BlockOffsets& bo) {
+        const __m128i lane = _mm_setr_epi32(0, 1, 2, 3);
+        const __m128i s1a  = _mm_add_epi32(_mm_set1_epi32(b.s1a), lane);
+        const __m128i s1b  = _mm_add_epi32(_mm_set1_epi32(b.s1b), lane);
+        const __m128i in_b = _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(
+            (__m256i)b.mask_b, _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6)));
+        // Clamping undoes the row padding, so that each state has a single id.
+        auto ids = [](int ofs, int last, __m128i s1) {
+            return _mm_min_epi32(_mm_add_epi32(_mm_set1_epi32(ofs), s1), _mm_set1_epi32(last));
+        };
+        uint64_t one[NSEED], key[NSEED];
+        for (int j = 0; j < NSEED; ++j) {
+            one[j] = atom_hash(DOM_CONST, 0, j);
+            key[j] = domain_key(DOM_STATE, j);
+        }
+        for (int i = 0; i < NUM_COMBOS; ++i) {
+            // Finished games have ofs == last, so every kept lane (s1 >= 0) clamps to it.
+            __m128i id = _mm_blendv_epi8(ids(bo.ofs[b.s2a][i], bo.last[b.s2a][i], s1a),
+                                         ids(bo.ofs[b.s2b][i], bo.last[b.s2b][i], s1b), in_b);
+            vl id64   = (vl)_mm256_cvtepi32_epi64(id);
+            vl win    = id64 == ROW_WIN;
+            vl over   = win | (id64 == ROW_LOSS);
+            vl is_one = misere ? over & ~win : win;
+            for (int j = 0; j < NSEED; ++j) {
+                vu atom = reduce(mix64<vu>(key[j] ^ (vu)id64));
+                vu form = reduce(one[j] + PRIME - atom);
+                vu constant = (vu)is_one & one[j];
+                scaled_[j][combo_keep[i]] = select(over, constant, form);
+            }
+        }
+    }
+
+    // Forms of all keeps from those of the full rolls.
+    void average_down() {
+        static constexpr uint64_t pow6[NUM_DICE + 1] = {1, 6, 36, 216, 1296, 7776, 46656};
+        for (int j = 0; j < NSEED; ++j) {
+            // sum_[K] = 6^(6-|K|) * form; six values below 2^61 sum to less than 2^64.
+            vu* sum = sum_[j];
+            for (int i = 0; i < NUM_COMBOS; ++i)
+                sum[combo_keep[i]] = scaled_[j][combo_keep[i]];
+            for (const AddStep& s : add_steps) {
+                vu acc = at(sum, s.child[0]);
+                #pragma GCC unroll 6
+                for (int f = 1; f < NUM_FACES; ++f) acc += at(sum, s.child[f]);
+                at(sum, s.keep) = reduce(acc);
+            }
+            for (int k = 0; k < NUM_KEEPS; ++k)
+                scaled_[j][k] = mul_small(sum[k], pow6[keep_size[k]]);
+        }
+    }
+
+    // Each lane's hash of a keep that may differ between lanes.
+    vu lookup(int seed, vl keep) const {
+        __m256i idx = (__m256i)(keep * LANES + vl{0, 1, 2, 3});
+        return (vu)_mm256_i64gather_epi64(reinterpret_cast<const long long*>(scaled_[seed]), idx, 8);
+    }
+    vu   get(int seed, int keep) const    { return scaled_[seed][keep]; }
+    void set_roll(int i, const vu (&h)[NSEED]) {
+        for (int j = 0; j < NSEED; ++j) scaled_[j][combo_keep[i]] = h[j];
+    }
+
+private:
+    alignas(64) vu scaled_[NSEED][NUM_KEEPS];  // 6^6 * form (full rolls: any common scale)
+    alignas(64) vu sum_[NSEED][NUM_KEEPS];
+};
+
+// -------------------------------------------------------------------------
+// DECISIONS
+// -------------------------------------------------------------------------
 
 struct Classes {
     long long cert = 0;       // best keep beats every other keep by > 2*err
@@ -559,223 +834,348 @@ struct Classes {
     long long unres_pos = 0;  // unresolved, 0 < gap <= 2*err
     long long gap_hist[20] = {};  // unres_pos by floor(-log10(gap))
     double min_cert_gap = 1.0;
+
+    void merge(const Classes& c) {
+        cert += c.cert;
+        tie_form += c.tie_form;
+        unres_zero += c.unres_zero;
+        unres_pos += c.unres_pos;
+        for (int h = 0; h < 20; ++h) gap_hist[h] += c.gap_hist[h];
+        min_cert_gap = std::min(min_cert_gap, c.min_cert_gap);
+    }
 };
-
-// Classifies both decisions rounds of one state (lane v,l of batch D).
-static void classify_state(const Decisions& D, int v, int l, long long sidx,
-                           double margin, Classes& c) {
-    static thread_local uint64_t H[924][NSEED], R[462][NSEED];
-    static uint64_t inv6 = powm(6, PRIME - 2);
-    const double win_val = misere ? 0.0 : 1.0;
-    int nc = (int)all_combos.size();
-
-    for (int di = 0; di < nc; ++di) {
-        int k = combo_keep[di];
-        long long n = D.NI[k][v][l];
-        for (int j = 0; j < NSEED; ++j) {
-            uint64_t one = atom_hash(DOM_CONST, 0, j);
-            if (n == NEXT_WIN)       H[k][j] = win_val == 1.0 ? one : 0;
-            else if (n == NEXT_LOSS) H[k][j] = win_val == 1.0 ? 0 : one;
-            else                     H[k][j] = subm(one, atom_hash(DOM_STATE, n, j));
-        }
-    }
-    for (int r = 0; r < 2; ++r) {
-        for (int sz = NUM_DICE - 1; sz >= 0; --sz)
-            for (int ki : keeps_by_size[sz]) {
-                const int* ch = add_child[ki];
-                for (int j = 0; j < NSEED; ++j) {
-                    uint64_t acc = 0;
-                    for (int f = 0; f < NUM_FACES; ++f) acc = addm(acc, H[ch[f]][j]);
-                    H[ki][j] = mulm(acc, inv6);
-                }
-            }
-        for (int di = 0; di < nc; ++di) {
-            int k = combo_keep[di];
-            double b1 = D.B1[r][k][v][l], gap = b1 - D.B2[r][k][v][l];
-            if (gap > margin) {
-                ++c.cert;
-                c.min_cert_gap = std::min(c.min_cert_gap, gap);
-                long long best = D.ID[r][k][v][l];
-                for (int j = 0; j < NSEED; ++j) R[di][j] = H[best][j];
-                continue;
-            }
-            int first = -1;
-            bool same = true;
-            for (int ki : sub_keeps[di]) {
-                if (b1 - D.KE[r][ki][v][l] > margin) continue;  // provably worse
-                if (first < 0) { first = ki; continue; }
-                for (int j = 0; j < NSEED; ++j) same &= H[ki][j] == H[first][j];
-                if (!same) break;
-            }
-            if (same) {
-                ++c.tie_form;
-                for (int j = 0; j < NSEED; ++j) R[di][j] = H[first][j];
-            } else {
-                if (gap == 0.0) ++c.unres_zero;
-                else {
-                    ++c.unres_pos;
-                    int bin = std::min(19, std::max(0, (int)std::floor(-std::log10(gap))));
-                    ++c.gap_hist[bin];
-                }
-                // The best value here is not pinned to one form: give it its own atom.
-                uint64_t id = ((uint64_t)sidx * 2 + r) * 462 + di;
-                for (int j = 0; j < NSEED; ++j) R[di][j] = atom_hash(DOM_OPAQUE, id, j);
-            }
-        }
-        for (int di = 0; di < nc; ++di)
-            for (int j = 0; j < NSEED; ++j) H[combo_keep[di]][j] = R[di][j];
-    }
-}
-
-// -------------------------------------------------------------------------
-// ANDERSON MIXING
-// -------------------------------------------------------------------------
-
-static constexpr int M_AA = 10;
-
-static void aug_solve(double* A, double* b, int pp) {
-    for (int col = 0; col < pp; ++col) {
-        int piv = col;
-        for (int row = col+1; row < pp; ++row)
-            if (std::fabs(A[row*pp+col]) > std::fabs(A[piv*pp+col])) piv = row;
-        if (piv != col) {
-            for (int j = 0; j < pp; ++j) std::swap(A[col*pp+j], A[piv*pp+j]);
-            std::swap(b[col], b[piv]);
-        }
-        if (std::fabs(A[col*pp+col]) < 1e-300) continue;
-        double inv = 1.0 / A[col*pp+col];
-        for (int row = col+1; row < pp; ++row) {
-            double fac = A[row*pp+col] * inv;
-            for (int j = col; j < pp; ++j) A[row*pp+j] -= fac * A[col*pp+j];
-            b[row] -= fac * b[col];
-        }
-    }
-    for (int col = pp-1; col >= 0; --col) {
-        if (std::fabs(A[col*pp+col]) < 1e-300) { b[col] = 0.0; continue; }
-        b[col] /= A[col*pp+col];
-        for (int row = 0; row < col; ++row) b[row] -= A[row*pp+col] * b[col];
-    }
-}
-
-// One Anderson(M_AA) step for a layer of n entries. G_buf/F_buf hold the last
-// evaluations G = F(X) and residuals G - X (slot-major); X[idx_of(i)] receives
-// the mixed iterate, clamped to [lo, hi].
-template <class IdxOf>
-static void anderson_mix(int iter, int n, const std::vector<double>& G_buf,
-                         const std::vector<double>& F_buf, IdxOf idx_of,
-                         std::vector<double>& X, double lo, double hi) {
-    int slot = iter % M_AA;
-    int p = (iter + 1 < M_AA) ? (iter + 1) : M_AA;
-    int slots[M_AA];
-    for (int j = 0; j < p; ++j) slots[j] = (slot - j + M_AA) % M_AA;
-    int pp = p + 1;
-    double A[(M_AA+1)*(M_AA+1)] = {};
-    double rhs[M_AA+1] = {};
-    for (int i = 0; i < p; ++i) {
-        const double* Fi = F_buf.data() + (long long)slots[i] * n;
-        for (int j = i; j < p; ++j) {
-            const double* Fj = F_buf.data() + (long long)slots[j] * n;
-            double dot = 0.0;
-            #pragma omp parallel for schedule(static) reduction(+:dot)
-            for (int k = 0; k < n; ++k) dot += Fi[k] * Fj[k];
-            A[i*pp+j] = A[j*pp+i] = dot;
-        }
-    }
-    double mean_diag = 0.0;
-    for (int i = 0; i < p; ++i) mean_diag += A[i*pp+i];
-    mean_diag /= p;
-    double reg_eps = 1e-10 * (mean_diag > 0.0 ? mean_diag : 1.0);
-    for (int i = 0; i < p; ++i) A[i*pp+i] += reg_eps;
-    for (int i = 0; i < p; ++i) { A[i*pp+p] = 1.0; A[p*pp+i] = 1.0; }
-    rhs[p] = 1.0;
-    aug_solve(A, rhs, pp);
-    double beta_l1 = 0.0;
-    for (int j = 0; j < p; ++j) beta_l1 += std::fabs(rhs[j]);
-    if (!(beta_l1 <= 20.0)) {
-        std::fill(rhs, rhs + pp, 0.0);
-        rhs[0] = 1.0;
-    }
-    #pragma omp parallel for schedule(static)
-    for (int i = 0; i < n; ++i) {
-        double mixed = 0.0;
-        for (int j = 0; j < p; ++j)
-            mixed += rhs[j] * G_buf[(long long)slots[j] * n + i];
-        X[idx_of(i)] = std::min(hi, std::max(lo, mixed));
-    }
-}
-
-// -------------------------------------------------------------------------
-// I/O
-// -------------------------------------------------------------------------
-
-static bool load_table(const std::string& path, std::vector<float>& V) {
-    std::ifstream in(path, std::ios::binary);
-    uint32_t magic = 0, version = 0;
-    int dims[6];
-    in.read(reinterpret_cast<char*>(&magic), 4);
-    in.read(reinterpret_cast<char*>(&version), 4);
-    in.read(reinterpret_cast<char*>(dims), sizeof(dims));
-    if (!in || magic != 0x424F4F54 || version != 1) return false;
-    V.resize(TOTAL_STATES);
-    in.read(reinterpret_cast<char*>(V.data()), TOTAL_STATES * sizeof(float));
-    return (bool)in;
-}
-
-// Version 2: float64 values, plus variant (0 normal, 1 misère) and the proven
-// bound on |V - V*| so readers can tell which decisions are certified.
-struct HeaderV2Extra { int32_t variant; int32_t reserved; double err_bound; };
-
-static void save_table_f64(const std::string& path, const std::vector<double>& V,
-                           double err_bound) {
-    std::ofstream out(path, std::ios::binary);
-    uint32_t magic = 0x424F4F54, version = 2;
-    int dims[6] = {DIM_L, DIM_L, DIM_D, DIM_D, DIM_S, DIM_S};
-    HeaderV2Extra extra{misere ? 1 : 0, 0, err_bound};
-    out.write(reinterpret_cast<const char*>(&magic), 4);
-    out.write(reinterpret_cast<const char*>(&version), 4);
-    out.write(reinterpret_cast<const char*>(dims), sizeof(dims));
-    out.write(reinterpret_cast<const char*>(&extra), sizeof(extra));
-    out.write(reinterpret_cast<const char*>(V.data()), TOTAL_STATES * sizeof(double));
-}
-
-// Reads a version-2 table (or a bare float64 dump from earlier verifier runs).
-static bool load_table_f64(const std::string& path, std::vector<double>& V) {
-    std::ifstream in(path, std::ios::binary);
-    uint32_t magic = 0, version = 0;
-    in.read(reinterpret_cast<char*>(&magic), 4);
-    in.read(reinterpret_cast<char*>(&version), 4);
-    if (magic == 0x424F4F54) {
-        int dims[6];
-        HeaderV2Extra extra;
-        in.read(reinterpret_cast<char*>(dims), sizeof(dims));
-        in.read(reinterpret_cast<char*>(&extra), sizeof(extra));
-        if (!in || version != 2 || extra.variant != (misere ? 1 : 0)) return false;
-    } else {
-        in.seekg(0);
-    }
-    in.read(reinterpret_cast<char*>(V.data()), TOTAL_STATES * sizeof(double));
-    return (bool)in;
-}
-
-static void save_table(const std::string& path, const std::vector<float>& V) {
-    std::ofstream out(path, std::ios::binary);
-    uint32_t magic = 0x424F4F54, version = 1;
-    int dims[6] = {DIM_L, DIM_L, DIM_D, DIM_D, DIM_S, DIM_S};
-    out.write(reinterpret_cast<const char*>(&magic), 4);
-    out.write(reinterpret_cast<const char*>(&version), 4);
-    out.write(reinterpret_cast<const char*>(dims), sizeof(dims));
-    out.write(reinterpret_cast<const char*>(V.data()), TOTAL_STATES * sizeof(float));
-}
-
-// -------------------------------------------------------------------------
-// MAIN
-// -------------------------------------------------------------------------
 
 struct Audit {
     long long differ = 0;    // decisions where this table's keep != refined keep
     long long wrong = 0;     // ... and the refined keep is provably better
     double max_loss = 0.0;   // largest win-probability loss over those decisions
+
+    void merge(const Audit& a) {
+        differ += a.differ;
+        wrong += a.wrong;
+        max_loss = std::max(max_loss, a.max_loss);
+    }
 };
+
+// Classifies all decisions of a batch and audits those implied by other tables.
+// Round 0 = keep after the 2nd throw (one reroll left), round 1 = keep after the
+// 1st throw (two rerolls left).
+class DecisionChecker {
+public:
+    static constexpr int MAX_AUDITS = 2;
+    Classes classes;
+    Audit audits[MAX_AUDITS];
+
+    // margin: per lane, the gap above which the better keep is proven. batch_id: unique
+    // over the whole run. audit_margin applies to the audits.
+    void check(const Batch& b, const BlockOffsets& bo, const double* V, vd margin,
+               uint64_t batch_id, const std::vector<const float*>& audit_tables,
+               double audit_margin) {
+        end_values(b, bo, V, E_);
+        for (size_t t = 0; t < audit_tables.size(); ++t)
+            end_values(b, bo, audit_tables[t], Ea_[t]);
+
+        bool hashed = false;  // hashes_ holds the forms of this round's full rolls
+        for (int r = 0; r < 2; ++r) {
+            average_down(E_);
+            find_top_two();
+
+            // Classify by gap first; most decisions need no hashing.
+            int num_open = 0;
+            vl  cert_count{};
+            vd  min_gap = vd{} + classes.min_cert_gap;
+            for (int i = 0; i < NUM_COMBOS; ++i) {
+                const Top& top = top_[combo_keep[i]];
+                vd gap  = top.best - top.second;
+                vl cert = gap > margin;
+                cert_count -= cert;
+                min_gap = select(cert, vmin(min_gap, gap), min_gap);
+                int open = lane_bits(cert) ^ 0xF;
+                open_[num_open] = {(uint16_t)i, (uint16_t)open};
+                num_open += open != 0;
+            }
+            for (int l = 0; l < LANES; ++l) {
+                classes.cert += cert_count[l];
+                classes.min_cert_gap = std::min(classes.min_cert_gap, min_gap[l]);
+            }
+
+            if (num_open > 0) {
+                if (!hashed) {
+                    hashes_.load_final_rolls(b, bo);
+                    if (r == 1) {  // round 0 was fully certified: follow its best keeps
+                        hashes_.average_down();
+                        for (int i = 0; i < NUM_COMBOS; ++i) best_forms(prev_id_[i], forms_[i]);
+                        for (int i = 0; i < NUM_COMBOS; ++i) hashes_.set_roll(i, forms_[i]);
+                    }
+                    hashed = true;
+                }
+                hashes_.average_down();
+                for (int o = 0; o < num_open; ++o) {
+                    const int i = open_[o].roll;
+                    best_forms(top_[combo_keep[i]].id, forms_[i]);
+                    prove_tie(i, open_[o].lanes, margin, (batch_id * 2 + r) * NUM_COMBOS);
+                }
+                if (r == 0) {  // the next round builds on the best keeps' forms
+                    for (int i = 0, o = 0; i < NUM_COMBOS; ++i) {
+                        if (o < num_open && open_[o].roll == i) ++o;  // done above
+                        else best_forms(top_[combo_keep[i]].id, forms_[i]);
+                    }
+                    for (int i = 0; i < NUM_COMBOS; ++i) hashes_.set_roll(i, forms_[i]);
+                }
+            }  // else if r == 0, round 1 rebuilds the forms if it needs them
+
+            for (size_t t = 0; t < audit_tables.size(); ++t)
+                audit(Ea_[t], audits[t], audit_margin);
+            for (int i = 0; i < NUM_COMBOS; ++i) {
+                prev_id_[i] = top_[combo_keep[i]].id;
+                E_[combo_keep[i]] = top_[combo_keep[i]].best;
+            }
+        }
+    }
+
+private:
+    struct Top  { vd best, second; vl id; };  // best two keeps of a roll; id = best keep
+    struct Best { vd best; vl id; };
+    struct Open { uint16_t roll, lanes; };
+
+    // top_[K] = best two values in E_ over different sub-keeps of K.
+    void find_top_two() {
+        for (int k = 0; k < NUM_KEEPS; ++k) top_[k] = {E_[k], vd{} - 1.0, vl{} + k};
+        for (int f = 0; f < NUM_FACES; ++f)
+            for (const Chain& ch : face_chains[f]) {
+                Top acc = top_[ch.keep[0]];
+                for (int n = 1; n < ch.length; ++n) {
+                    Top& a = top_[ch.keep[n]];
+                    vl m = acc.best > a.best;
+                    vd second = vmax(vmin(a.best, acc.best), vmax(a.second, acc.second));
+                    a = acc = {vmax(a.best, acc.best), second, select(m, acc.id, a.id)};
+                }
+            }
+    }
+
+    void best_forms(vl id, vu (&out)[NSEED]) const {
+        for (int j = 0; j < NSEED; ++j) out[j] = hashes_.lookup(j, id);
+    }
+
+    // For the given lanes of a roll: do all keeps within margin of the best share its form?
+    void prove_tie(int roll, int lanes, vd margin, uint64_t opaque_base) {
+        const Top& top = top_[combo_keep[roll]];
+        vu (&best)[NSEED] = forms_[roll];
+        vl other_form{};
+        for (int k : sub_keeps[roll]) {
+            vl near = ~(top.best - E_[k] > margin);  // not provably worse
+            vl diff = (hashes_.get(0, k) != best[0]) | (hashes_.get(1, k) != best[1]);
+            other_form |= near & diff;
+        }
+        int unresolved = lane_bits(other_form) & lanes;
+        classes.tie_form += __builtin_popcount(lanes ^ unresolved);
+        for (int l = 0; l < LANES; ++l) {
+            if (!(unresolved >> l & 1)) continue;
+            double gap = top.best[l] - top.second[l];
+            if (gap == 0.0) {
+                ++classes.unres_zero;
+            } else {
+                ++classes.unres_pos;
+                int bin = std::min(19, std::max(0, (int)std::floor(-std::log10(gap))));
+                ++classes.gap_hist[bin];
+            }
+            // The best value here is not pinned to one form: give it its own atom.
+            uint64_t id = (opaque_base + roll) * LANES + l;
+            for (int j = 0; j < NSEED; ++j) best[j][l] = atom_hash(DOM_OPAQUE, id, j);
+        }
+    }
+
+    // Compares the best keeps of another table with those in top_, whose keep values
+    // are in E_. Advances E, the other table's values, by one round.
+    void audit(vd* E, Audit& au, double margin) {
+        average_down(E);
+        for (int k = 0; k < NUM_KEEPS; ++k) best_[k] = {E[k], vl{} + k};
+        for (int f = 0; f < NUM_FACES; ++f)
+            for (const Chain& ch : face_chains[f]) {
+                Best acc = best_[ch.keep[0]];
+                for (int n = 1; n < ch.length; ++n) {
+                    Best& a = best_[ch.keep[n]];
+                    vl m = acc.best > a.best;
+                    a = acc = {vmax(a.best, acc.best), select(m, acc.id, a.id)};
+                }
+            }
+        for (int i = 0; i < NUM_COMBOS; ++i) {
+            const int k = combo_keep[i];
+            E[k] = best_[k].best;
+            int differ = lane_bits(best_[k].id != top_[k].id);
+            for (; differ; differ &= differ - 1) {
+                int l = __builtin_ctz(differ);
+                double loss = top_[k].best[l] - E_[best_[k].id[l]][l];
+                ++au.differ;
+                au.wrong += loss > margin;
+                au.max_loss = std::max(au.max_loss, loss);
+            }
+        }
+    }
+
+    alignas(64) vd E_[NUM_KEEPS];               // refined value of every keep
+    alignas(64) vd Ea_[MAX_AUDITS][NUM_KEEPS];  // the same for audited tables
+    alignas(64) Top  top_[NUM_KEEPS];
+    alignas(64) Best best_[NUM_KEEPS];
+    vl prev_id_[NUM_COMBOS];
+    vu forms_[NUM_COMBOS][NSEED];
+    Open open_[NUM_COMBOS + 1];
+    FormHashes hashes_;
+};
+
+// -------------------------------------------------------------------------
+// I/O
+// -------------------------------------------------------------------------
+
+// Files hold [l1][l2][d1][d2][s1][s2] with full 31x31 shield dimensions; entries
+// with s1+s2 > 30 are unused.
+static constexpr size_t FILE_PAIR = (size_t)DIM_DD * DIM_S * DIM_S;
+static constexpr uint32_t MAGIC = 0x424F4F54;
+static constexpr int32_t FILE_DIMS[6] = {DIM_L, DIM_L, DIM_D, DIM_D, DIM_S, DIM_S};
+
+struct Header { uint32_t magic, version; int32_t dims[6]; };
+// Version 2: float64 values, plus variant (0 normal, 1 misère) and the proven
+// bound on |V - V*| so readers can tell which decisions are certified.
+struct HeaderV2Extra { int32_t variant; int32_t reserved; double err_bound; };
+
+template <class T>
+static bool read_values(std::istream& in, Table<T>& t) {
+    allocate_values(t);
+    std::vector<T> buf(FILE_PAIR);
+    for (int l1 = 0; l1 < DIM_L; ++l1)
+    for (int l2 = 0; l2 < DIM_L; ++l2) {
+        if (!in.read(reinterpret_cast<char*>(buf.data()), FILE_PAIR * sizeof(T))) return false;
+        T* p = t.pair(l1, l2);
+        for (int dd = 0; dd < DIM_DD; ++dd) {
+            T* block = p + (size_t)dd * BLOCK;
+            for (int s1 = 0; s1 < DIM_S; ++s1)
+                std::copy_n(&buf[((size_t)dd * DIM_S + s1) * DIM_S], DIM_S - s1, block + row_start[s1]);
+            pad_rows(block);
+        }
+    }
+    return true;
+}
+
+template <class T>
+static void write_values(std::ostream& out, const Table<T>& t) {
+    std::vector<T> buf(FILE_PAIR, T(0.5));
+    for (int l1 = 0; l1 < DIM_L; ++l1)
+    for (int l2 = 0; l2 < DIM_L; ++l2) {
+        const T* p = t.pair(l1, l2);
+        for (int dd = 0; dd < DIM_DD; ++dd)
+            for (int s1 = 0; s1 < DIM_S; ++s1)
+                std::copy_n(p + (size_t)dd * BLOCK + row_start[s1], DIM_S - s1,
+                            &buf[((size_t)dd * DIM_S + s1) * DIM_S]);
+        out.write(reinterpret_cast<const char*>(buf.data()), FILE_PAIR * sizeof(T));
+    }
+}
+
+static bool load_table(const std::string& path, Table<float>& t) {
+    std::ifstream in(path, std::ios::binary);
+    Header h;
+    in.read(reinterpret_cast<char*>(&h), sizeof(h));
+    if (!in || h.magic != MAGIC || h.version != 1) return false;
+    return read_values(in, t);
+}
+
+// Reads a version-2 table (or a bare float64 dump from earlier verifier runs).
+static bool load_table_f64(const std::string& path, Table<double>& t) {
+    std::ifstream in(path, std::ios::binary);
+    Header h;
+    HeaderV2Extra extra;
+    in.read(reinterpret_cast<char*>(&h), sizeof(h));
+    if (!in) return false;
+    if (h.magic == MAGIC) {
+        in.read(reinterpret_cast<char*>(&extra), sizeof(extra));
+        if (!in || h.version != 2 || extra.variant != (misere ? 1 : 0)) return false;
+    } else {
+        in.seekg(0);
+    }
+    return read_values(in, t);
+}
+
+template <class T>
+static bool save_table(const std::string& path, const Table<T>& t, const HeaderV2Extra* extra) {
+    std::ofstream out(path, std::ios::binary);
+    Header h{MAGIC, extra ? 2u : 1u, {}};
+    std::copy_n(FILE_DIMS, 6, h.dims);
+    out.write(reinterpret_cast<const char*>(&h), sizeof(h));
+    if (extra) out.write(reinterpret_cast<const char*>(extra), sizeof(*extra));
+    write_values(out, t);
+    out.close();
+    return out.good();
+}
+
+// -------------------------------------------------------------------------
+// PER-STATE ERROR BOUNDS (--tight)
+// -------------------------------------------------------------------------
+
+// Bounds |V - V*| for each state of a layer, storing the bounds in Eb. True errors
+// satisfy err <= R + B(err), where R is the residual of V per state, and B is a
+// contraction, so any e >= R + B(e) is a bound. Returns a note for the log.
+// fallback: the layer bound, used if no such e is found.
+static std::string bound_states(const Layer& layer, Table<double>& V, Table<double>& Eb,
+                                double fallback, Anderson& mixer) {
+    const int np = layer.count();
+    std::vector<double> R[2];
+    double r_max = 0.0;
+    for (int q = 0; q < np; ++q) {
+        // Residual in long double; 5e-17 covers its own rounding.
+        R[q].resize(PAIR);
+        const double* v = layer.pair(V, q);
+        #pragma omp parallel for schedule(dynamic, 1) reduction(max:r_max)
+        for (int dd = 0; dd < DIM_DD; ++dd) {
+            static thread_local BlockOffsets bo;
+            bo.build(dd, layer.lives[q]);
+            double* rb = &R[q][(size_t)dd * BLOCK];
+            for (int s1 = 0; s1 < DIM_S; ++s1)
+                for (int s2 = 0; s2 < DIM_S - s1; ++s2) {
+                    int c = row_start[s1] + s2;
+                    long double t = turn_value_ld(bo, s1, s2, V.data());
+                    rb[c] = (double)fabsl(t - (long double)v[(size_t)dd * BLOCK + c]) * (1 + 1e-12) + 5e-17;
+                    r_max = std::max(r_max, rb[c]);
+                }
+            pad_rows(rb);
+        }
+    }
+
+    const double* const add[2] = {R[0].data(), R[1].data()};
+    int iters = solve_layer<Op::ERROR>(layer, Eb, add, 1e-4 * r_max, 200, mixer);
+
+    // Inflate the approximate solution and check e >= R + B(e) on every state.
+    std::vector<double> e[2], g(PAIR);
+    for (int q = 0; q < np; ++q) e[q].assign(layer.pair(Eb, q), layer.pair(Eb, q) + PAIR);
+    bool proven = false;
+    double e_max = 0.0;
+    for (double delta = 1e-2; delta < 2.0 && !proven; delta *= 4) {
+        e_max = 0.0;
+        for (int q = 0; q < np; ++q) {
+            double* x = layer.pair(Eb, q);
+            for (int i = 0; i < PAIR; ++i) {
+                x[i]  = e[q][i] * (1 + delta) + delta * r_max;
+                e_max = std::max(e_max, x[i]);
+            }
+        }
+        proven = true;
+        for (int q = 0; q < np && proven; ++q) {
+            apply_pair<Op::ERROR>(layer.lives[q], Eb.data(), g.data(), add[q]);
+            const double* x = layer.pair(Eb, q);
+            for (int i = 0; i < PAIR; ++i) proven &= g[i] * (1 + 1e-12) <= x[i];
+        }
+    }
+    if (!proven) {
+        for (int q = 0; q < np; ++q) std::fill_n(layer.pair(Eb, q), PAIR, fallback);
+        e_max = fallback;
+    }
+    std::ostringstream o;
+    o << std::scientific << std::setprecision(2) << "  r_ld<=" << r_max
+      << "  e_max=" << e_max << (proven ? "" : " [FALLBACK]") << "  e-iters=" << iters;
+    return o.str();
+}
+
+// -------------------------------------------------------------------------
+// MAIN
+// -------------------------------------------------------------------------
 
 int main(int argc, char** argv) {
     std::string in_path, out_path, save_f64, load_f64;
@@ -802,190 +1202,90 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    auto t0 = std::chrono::high_resolution_clock::now();
+    const double t0 = omp_get_wtime();
     std::cout << "=== Booty Dice Verifier (" << (misere ? "misere" : "normal") << ") ===" << std::endl;
-    build_dice_tables();
-    build_transition_matrix();
-    build_effects();
+    for (int s = 0, pos = 0; s < DIM_S; pos += DIM_S - s + ROW_PAD, ++s) row_start[s] = pos;
     build_lattice();
+    build_effects();
+    build_batches();
 
-    std::vector<float> Vf;
+    Table<float> Vf;   // the input table
+    Table<double> V;   // refined values
     if (!load_table(in_path, Vf)) {
         std::cerr << "Cannot read " << in_path << std::endl;
         return 1;
     }
-    std::vector<double> V(Vf.begin(), Vf.end());
     if (!load_f64.empty()) {
         if (!load_table_f64(load_f64, V)) {
             std::cerr << "Cannot read " << load_f64 << std::endl;
             return 1;
         }
+    } else {
+        allocate_values(V);
+        #pragma omp parallel for schedule(static)
+        for (size_t i = TABLE_START; i < TABLE_SIZE; ++i) V.data()[i] = Vf.data()[i];
     }
     const int max_iters = (load_f64.empty() || tight) ? MAX_ITERATIONS : 0;
     const double refine_thresh = tight ? 1e-14 : REFINE_THRESH;
-    std::vector<double> R, Eb;  // --tight: per-state residual and proven error bound
-    if (tight) { R.assign(TOTAL_STATES, 0.0); Eb.assign(TOTAL_STATES, 0.0); }
+    Table<double> Eb;  // --tight: proven error bound per state
+    if (tight) Eb.allocate(0.0, 0.0);
 
-    struct Layer { int a, b; };
-    std::vector<Layer> layers;
-    for (int b = 1; b <= MAX_LIVES; ++b)
-        for (int a = 1; a <= b; ++a)
-            layers.push_back({a, b});
+    double eps_layer[DIM_L][DIM_L] = {};  // proven bound on |V - V*|, for a <= b
 
-    static constexpr int MAX_N_LAYER = 2 * DIM_D * DIM_D * 496;
-    std::vector<double> G_buf((long long)M_AA * MAX_N_LAYER);
-    std::vector<double> F_buf((long long)M_AA * MAX_N_LAYER);
-    std::vector<double> gv_buf(MAX_N_LAYER);
-    std::vector<std::vector<LayerState>> layer_states(layers.size());
-    double eps_layer[MAX_LIVES][MAX_LIVES] = {};  // proven bound on |V - V*|
-
-    // Phase 1: refine each layer to REFINE_THRESH and bound its error.
+    // Phase 1: refine each layer to the threshold and bound its error. Lives never
+    // increase, so layers refer only to themselves and to layers already done.
     std::cout << "Phase 1: double-precision refinement (Anderson(" << M_AA << "))..." << std::endl;
     double eps_low = 0.0;
-    for (size_t li = 0; li < layers.size(); ++li) {
-        auto [a, b] = layers[li];
-        auto& lstates = layer_states[li];
-        auto push_lp = [&](int l1, int l2) {
-            for (int d1 = 0; d1 < DIM_D; ++d1)
-            for (int d2 = 0; d2 < DIM_D; ++d2)
-            for (int s1 = 0; s1 < DIM_S; ++s1)
-            for (int s2 = 0; s2 < DIM_S - s1; ++s2) {
-                State st{l1, l2, d1, d2, s1, s2};
-                lstates.push_back({state_index(st), st});
-            }
-        };
-        push_lp(a-1, b-1);
-        if (a != b) push_lp(b-1, a-1);
-        int n = (int)lstates.size();
-        int nbatch = (n + BATCH - 1) / BATCH;
+    {
+        Anderson mixer;
+        std::vector<double> tv(PAIR);
+        for (int b = 0; b < DIM_L; ++b)
+        for (int a = 0; a <= b; ++a) {
+            const Layer layer(a, b);
+            const double* const no_add[2] = {nullptr, nullptr};
+            int iters = solve_layer<Op::VALUE>(layer, V, no_add, refine_thresh, max_iters, mixer);
 
-        // Returns max|T(V) - V| over the layer, storing T(V) in out.
-        auto sweep = [&](double* out) {
-            double res = 0.0;
-            #pragma omp parallel for schedule(dynamic, 4) reduction(max:res)
-            for (int bi = 0; bi < nbatch; ++bi) {
-                int i0 = bi * BATCH;
-                int cnt = std::min(BATCH, n - i0);
-                bellman_batch(&lstates[i0], cnt, V.data(), out + i0);
-                for (int k = 0; k < cnt; ++k)
-                    res = std::max(res, std::fabs(out[i0 + k] - V[lstates[i0 + k].idx]));
+            // Certified residual of the stored V (re-measured, whatever the loop did).
+            double r = 0.0;
+            for (int q = 0; q < layer.count(); ++q) {
+                apply_pair<Op::VALUE>(layer.lives[q], V.data(), tv.data());
+                r = std::max(r, max_abs_diff(tv.data(), layer.pair(V, q)));
             }
-            return res;
-        };
+            r += FP_SLACK;
+            double eps = eps_low + r / (1.0 - RHO);
+            eps_layer[a][b] = eps;
+            eps_low = std::max(eps_low, eps);
 
-        int iters = 0;
-        for (int iter = 0; iter < max_iters; ++iter) {
-            int slot = iter % M_AA;
-            double* G_slot = G_buf.data() + (long long)slot * n;
-            double* F_slot = F_buf.data() + (long long)slot * n;
-            double res = sweep(G_slot);
-            ++iters;
-            if (res < refine_thresh) break;
-            #pragma omp parallel for schedule(static)
-            for (int i = 0; i < n; ++i) F_slot[i] = G_slot[i] - V[lstates[i].idx];
-            anderson_mix(iter, n, G_buf, F_buf, [&](int i) { return lstates[i].idx; }, V, 0.0, 1.0);
+            std::string tight_note;
+            if (tight) tight_note = bound_states(layer, V, Eb, eps, mixer);
+
+            std::cout << "Layer (" << std::setw(2) << a+1 << "," << std::setw(2) << b+1 << ")"
+                      << "  iters=" << std::setw(3) << iters
+                      << (iters == MAX_ITERATIONS ? " [CAP]" : "      ")
+                      << std::scientific << std::setprecision(2)
+                      << "  residual=" << r << "  |V-V*|<=" << eps << tight_note
+                      << std::fixed << std::setprecision(1)
+                      << "  elapsed=" << omp_get_wtime() - t0 << "s" << std::endl;
         }
-
-        // Certified residual of the stored V (re-measured, whatever the loop did).
-        double r = sweep(gv_buf.data()) + FP_SLACK;
-        double eps = eps_low + r / (1.0 - RHO);
-        eps_layer[a-1][b-1] = eps_layer[b-1][a-1] = eps;
-        eps_low = std::max(eps_low, eps);
-
-        std::string tight_note;
-        if (tight) {
-            // Residual in long double; 5e-17 covers its own rounding.
-            double r_max = 0.0;
-            #pragma omp parallel for schedule(dynamic, 64) reduction(max:r_max)
-            for (int i = 0; i < n; ++i) {
-                long double t = turn_value_ld(lstates[i].s, V.data());
-                double ri = (double)fabsl(t - (long double)V[lstates[i].idx]) * (1 + 1e-12) + 5e-17;
-                R[lstates[i].idx] = ri;
-                r_max = std::max(r_max, ri);
-            }
-            // Error bound: the fixed point of e = R + B(e) bounds |V - V*|
-            // (true errors satisfy err <= R + B(err), and B is a contraction).
-            // Plain iteration from 0 approaches it from below; then inflate and
-            // check e >= R + B(e) (a supersolution, hence >= the fixed point).
-            auto bsweep = [&](double* out) {
-                double chg = 0.0;
-                #pragma omp parallel for schedule(dynamic, 4) reduction(max:chg)
-                for (int bi = 0; bi < nbatch; ++bi) {
-                    int i0 = bi * BATCH;
-                    int cnt = std::min(BATCH, n - i0);
-                    bellman_batch(&lstates[i0], cnt, Eb.data(), out + i0, true);
-                    for (int k = 0; k < cnt; ++k) {
-                        out[i0 + k] += R[lstates[i0 + k].idx];
-                        chg = std::max(chg, out[i0 + k] - Eb[lstates[i0 + k].idx]);
-                    }
-                }
-                return chg;
-            };
-            int eit = 0;
-            for (; eit < 200; ++eit) {
-                double* G_slot = G_buf.data() + (long long)(eit % M_AA) * n;
-                double* F_slot = F_buf.data() + (long long)(eit % M_AA) * n;
-                bsweep(G_slot);
-                double res = 0.0;
-                #pragma omp parallel for schedule(static) reduction(max:res)
-                for (int i = 0; i < n; ++i) {
-                    F_slot[i] = G_slot[i] - Eb[lstates[i].idx];
-                    res = std::max(res, std::fabs(F_slot[i]));
-                }
-                if (res < 1e-4 * r_max) {
-                    #pragma omp parallel for schedule(static)
-                    for (int i = 0; i < n; ++i) Eb[lstates[i].idx] = G_slot[i];
-                    break;
-                }
-                anderson_mix(eit, n, G_buf, F_buf, [&](int i) { return lstates[i].idx; }, Eb, 0.0, 1.0);
-            }
-            bool proven = false;
-            for (double delta = 1e-2; delta < 2.0 && !proven; delta *= 4) {
-                #pragma omp parallel for schedule(static)
-                for (int i = 0; i < n; ++i) gv_buf[i] = Eb[lstates[i].idx];  // keep e_k
-                for (int i = 0; i < n; ++i) Eb[lstates[i].idx] = gv_buf[i] * (1 + delta) + delta * r_max;
-                std::vector<double> G(n);
-                double worst = -1.0;  // max of (R + B(e)) * (1 + 1e-12) - e
-                bsweep(G.data());
-                for (int i = 0; i < n; ++i)
-                    worst = std::max(worst, G[i] * (1 + 1e-12) - Eb[lstates[i].idx]);
-                proven = worst <= 0.0;
-                if (!proven)
-                    for (int i = 0; i < n; ++i) Eb[lstates[i].idx] = gv_buf[i];
-            }
-            double e_max = 0.0;
-            if (!proven) {  // fall back to the layer bound, always valid
-                for (int i = 0; i < n; ++i) Eb[lstates[i].idx] = eps;
-                e_max = eps;
-            } else {
-                for (int i = 0; i < n; ++i) e_max = std::max(e_max, Eb[lstates[i].idx]);
-            }
-            std::ostringstream o;
-            o << std::scientific << std::setprecision(2) << "  r_ld<=" << r_max
-              << "  e_max=" << e_max << (proven ? "" : " [FALLBACK]") << "  e-iters=" << eit;
-            tight_note = o.str();
-        }
-
-        double elapsed = std::chrono::duration<double>(
-            std::chrono::high_resolution_clock::now() - t0).count();
-        std::cout << "Layer (" << std::setw(2) << a << "," << std::setw(2) << b << ")"
-                  << "  iters=" << std::setw(3) << iters
-                  << (iters == MAX_ITERATIONS ? " [CAP]" : "      ")
-                  << std::scientific << std::setprecision(2)
-                  << "  residual=" << r << "  |V-V*|<=" << eps << tight_note
-                  << std::fixed << std::setprecision(1)
-                  << "  elapsed=" << elapsed << "s" << std::endl;
     }
 
     if (!save_f64.empty()) {
-        save_table_f64(save_f64, V, eps_low);
+        const HeaderV2Extra extra{misere ? 1 : 0, 0, eps_low};
+        if (!save_table(save_f64, V, &extra)) {
+            std::cerr << "Cannot write " << save_f64 << std::endl;
+            return 1;
+        }
         std::cout << "Wrote refined float64 table to " << save_f64 << std::endl;
     }
 
-    std::vector<float> Vr;
+    Table<float> Vr;  // refined values rounded to float32, if requested
     if (!out_path.empty()) {
-        Vr.assign(V.begin(), V.end());
-        save_table(out_path, Vr);
+        allocate_values(Vr);
+        for (size_t i = TABLE_START; i < TABLE_SIZE; ++i) Vr.data()[i] = (float)V.data()[i];
+        if (!save_table(out_path, Vr, nullptr)) {
+            std::cerr << "Cannot write " << out_path << std::endl;
+            return 1;
+        }
         std::cout << "Wrote refined float32 table to " << out_path << std::endl;
     }
 
@@ -997,89 +1297,61 @@ int main(int argc, char** argv) {
 
     // Phase 2: certify every decision and audit the float32 table(s).
     std::cout << "Phase 2: certifying decisions..." << std::endl;
+    std::vector<const float*> audit_tables = {Vf.data()};
+    if (!Vr.empty()) audit_tables.push_back(Vr.data());
     Classes cls;
-    Audit audit_in, audit_out;
-    for (size_t li = 0; li < layers.size(); ++li) {
-        auto [a, b] = layers[li];
-        const auto& lstates = layer_states[li];
-        int n = (int)lstates.size();
-        int nbatch = (n + BATCH - 1) / BATCH;
+    Audit audits[DecisionChecker::MAX_AUDITS];
+    double max_state_bound = 0.0;
+    for (int b = 0; b < DIM_L; ++b)
+    for (int a = 0; a <= b; ++a) {
+        const Layer layer(a, b);
         // Keep values inherit the error bound of the next states (this layer or lower).
-        double margin = 2.0 * eps_layer[a-1][b-1] + FP_SLACK;
+        const double margin = 2.0 * eps_layer[a][b] + FP_SLACK;
 
         #pragma omp parallel
         {
-            auto D  = std::make_unique<Decisions>();
-            auto Df = std::make_unique<Decisions>();
-            Audit ain, aout;
-            Classes c;
-            #pragma omp for schedule(dynamic, 4)
-            for (int bi = 0; bi < nbatch; ++bi) {
-                int i0 = bi * BATCH;
-                int cnt = std::min(BATCH, n - i0);
-                decide_batch(&lstates[i0], cnt, V.data(), *D);
-                for (int i = 0; i < cnt; ++i) {
-                    double m = margin;
+            auto checker = std::make_unique<DecisionChecker>();
+            auto bo = std::make_unique<BlockOffsets>();
+            #pragma omp for collapse(2) schedule(dynamic, 1)
+            for (int q = 0; q < layer.count(); ++q)
+            for (int dd = 0; dd < DIM_DD; ++dd) {
+                bo->build(dd, layer.lives[q]);
+                const uint64_t block_id =
+                    (uint64_t)(q ? b * DIM_L + a : a * DIM_L + b) * DIM_DD + dd;
+                for (int bi = 0; bi < NUM_BATCHES; ++bi) {
+                    vd m = vd{} + margin;
                     if (tight) {
                         // Every keep value is an average of successor values, so its
                         // error is at most the largest successor bound.
-                        double e = 0.0;
-                        for (int ki : keeps_by_size[NUM_DICE]) {
-                            long long nx = D->NI[ki][i / LANES][i % LANES];
-                            if (nx >= 0) e = std::max(e, Eb[nx]);
-                        }
+                        vd e{};
+                        for_successors(batches[bi], *bo, Eb.data(), [&](int, vd x) { e = vmax(e, x); });
                         m = 2.0 * e + 1e-14;  // + rounding of the double keep values
                     }
-                    classify_state(*D, i / LANES, i % LANES, lstates[i0 + i].idx, m, c);
+                    checker->check(batches[bi], *bo, V.data(), m, block_id * NUM_BATCHES + bi,
+                                   audit_tables, margin);
                 }
-                auto audit = [&](const std::vector<float>& T, Audit& au) {
-                    decide_batch(&lstates[i0], cnt, T.data(), *Df);
-                    for (int r = 0; r < 2; ++r)
-                        for (int di = 0; di < (int)all_combos.size(); ++di) {
-                            int k = combo_keep[di];
-                            for (int i = 0; i < cnt; ++i) {
-                                int v = i / LANES, l = i % LANES;
-                                long long kf = Df->ID[r][k][v][l];
-                                if (kf == D->ID[r][k][v][l]) continue;
-                                double loss = D->B1[r][k][v][l] - D->KE[r][kf][v][l];
-                                ++au.differ;
-                                if (loss > margin) ++au.wrong;
-                                au.max_loss = std::max(au.max_loss, loss);
-                            }
-                        }
-                };
-                audit(Vf, ain);
-                if (!Vr.empty()) audit(Vr, aout);
             }
             #pragma omp critical
             {
-                cls.cert += c.cert;
-                cls.tie_form += c.tie_form;
-                cls.unres_zero += c.unres_zero;
-                cls.unres_pos += c.unres_pos;
-                for (int h = 0; h < 20; ++h) cls.gap_hist[h] += c.gap_hist[h];
-                cls.min_cert_gap = std::min(cls.min_cert_gap, c.min_cert_gap);
-                for (auto [dst, src] : {std::pair{&audit_in, &ain}, std::pair{&audit_out, &aout}}) {
-                    dst->differ += src->differ;
-                    dst->wrong += src->wrong;
-                    dst->max_loss = std::max(dst->max_loss, src->max_loss);
-                }
+                cls.merge(checker->classes);
+                for (int t = 0; t < DecisionChecker::MAX_AUDITS; ++t) audits[t].merge(checker->audits[t]);
             }
         }
+        if (tight)
+            for (int q = 0; q < layer.count(); ++q) {
+                const double* e = layer.pair(Eb, q);
+                max_state_bound = std::max(max_state_bound, *std::max_element(e, e + PAIR));
+            }
     }
 
-    State start{9, 9, 5, 5, 0, 0};
-    double eps_start = eps_layer[9][9];
+    const int start = cell(5, 5, 0, 0);
     std::cout << std::setprecision(12) << std::fixed
-              << "V(start) = " << V[state_index(start)]
-              << std::scientific << std::setprecision(2) << "  +/- " << eps_start << std::endl;
+              << "V(start) = " << V.pair(9, 9)[start]
+              << std::scientific << std::setprecision(2) << "  +/- " << eps_layer[9][9] << std::endl;
     std::cout << "Max proven error |V - V*|: " << eps_low << std::endl;
-    if (tight) {
-        double e_all = 0.0;
-        for (const auto& ls : layer_states) for (const auto& q : ls) e_all = std::max(e_all, Eb[q.idx]);
-        std::cout << "Per-state bounds (--tight): |V - V*|(start) <= " << Eb[state_index(start)]
-                  << ", max over states " << e_all << std::endl;
-    }
+    if (tight)
+        std::cout << "Per-state bounds (--tight): |V - V*|(start) <= " << Eb.pair(9, 9)[start]
+                  << ", max over states " << max_state_bound << std::endl;
     long long n_dec = cls.cert + cls.tie_form + cls.unres_zero + cls.unres_pos;
     std::cout << "Decisions checked: " << n_dec << std::endl;
     std::cout << "  proven: unique optimum (gap > 2*err):       " << cls.cert
@@ -1096,11 +1368,10 @@ int main(int argc, char** argv) {
                   << ", provably suboptimal = " << au.wrong
                   << ", max win-prob loss = " << au.max_loss << std::endl;
     };
-    report("Input table   ", audit_in);
-    if (!Vr.empty()) report("Refined float32", audit_out);
+    report("Input table   ", audits[0]);
+    if (!Vr.empty()) report("Refined float32", audits[1]);
 
-    double total = std::chrono::duration<double>(
-        std::chrono::high_resolution_clock::now() - t0).count();
-    std::cout << "Done. Total time: " << std::fixed << std::setprecision(1) << total << "s" << std::endl;
+    std::cout << "Done. Total time: " << std::fixed << std::setprecision(1)
+              << omp_get_wtime() - t0 << "s" << std::endl;
     return 0;
 }

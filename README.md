@@ -44,7 +44,7 @@ make clean        # remove compiled binaries (does NOT delete .bin tables)
 
 Progress is printed layer by layer (55 layers total). The solver uses all available CPU cores via OpenMP.
 
-### Optional — proven-optimal tables (~13 min each on 4 cores)
+### Optional — proven-optimal tables (~3 min each on 20 threads)
 
 The solver stops at a 1e-4 tolerance, which is close but not exact: some of its keep choices are provably suboptimal (by at most ~0.02% win probability). `./verify` re-solves in double precision, proves an error bound, certifies every decision, and can write a float64 table for the CLI:
 
@@ -53,7 +53,7 @@ The solver stops at a 1e-4 tolerance, which is close but not exact: some of its 
 ./verify booty_dice_misere.bin --misere --save-f64 booty_dice_misere_f64.bin     # ~458 MB
 ```
 
-Add `--tight` for per-state error bounds (~5e-13 instead of ~1e-9; ~35 min each). See *Verification* in [SOLVER_NOTES.md](SOLVER_NOTES.md) for the method and results.
+Add `--tight` for per-state error bounds (~5e-13 instead of ~1e-9; ~6 min instead of ~3 on a busy 20-thread machine). See *Verification* in [SOLVER_NOTES.md](SOLVER_NOTES.md) for the method and results.
 
 ---
 
